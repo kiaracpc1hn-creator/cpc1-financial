@@ -101,6 +101,8 @@ const SYNC_LISTS = {
   'trash': { field: 'trash', id: recId, clean: x => sanitizeVoucherForHash(x) },
   'users': { field: 'users', id: recId, append: true },
   'chiHoList': { field: 'chiHoList', id: x => String(x).trim().toLowerCase(), append: true },
+  'hoaDonList': { field: 'hoaDonList', id: x => String(x).trim().toLowerCase(), append: true },
+  'tag-colors': { field: 'tagColors', id: x => x.k, append: true },
   'deleted-user-keys': { field: 'deletedUserKeys', id: x => String(x), append: true },
   'purged-invoices': { field: 'purgedInvoices', id: recId, append: true }
 };
@@ -342,7 +344,7 @@ async function loadAll() {
   STATE.users = [];
   // "Đã xoá" trước, rồi mới tới danh sách tài khoản
   const keysOk = await loadList('deleted-user-keys');
-  const [usersOk] = await Promise.all(['users', 'trash', 'invoice-texts', 'invoices', 'payees', 'chiHoList', 'purged-invoices'].map(loadList));
+  const [usersOk] = await Promise.all(['users', 'trash', 'invoice-texts', 'invoices', 'payees', 'chiHoList', 'hoaDonList', 'tag-colors', 'purged-invoices'].map(loadList));
   attachInvoiceTexts();
   collectInvoiceTexts(); // chuyển chữ PDF từ dữ liệu cũ sang danh sách riêng
   if (_textsDirty || (STATE.invoices || []).some(r => r.rawText) && _listBase['invoices'] && /"rawText"/.test(_listBase['invoices'])) { _listDirty.add('invoices'); _listDirty.add('invoice-texts'); }
@@ -358,6 +360,17 @@ async function loadAll() {
     STATE.claudeApiKey = c ? c.value : '';
     STATE.geminiApiKey = g ? g.value : '';
   } catch (e) { STATE.claudeApiKey = ''; STATE.geminiApiKey = ''; }
+
+  // Lần đầu dùng danh sách "Hoá đơn": tự lấy các tên người thụ hưởng dạng "... hóa đơn" đang có trong Kho
+  if (_listBase['hoaDonList'] == null && !(STATE.hoaDonList || []).length && !_listDirty.has('hoaDonList')) {
+    const cur = await window.storage.cloudRead('hoaDonList');
+    if (cur.ok && cur.value == null) {
+      const chiHo = new Set((STATE.chiHoList || []).map(benKey));
+      STATE.hoaDonList = getBeneficiaryGroups(STATE.invoices || []).map(g => g.name)
+        .filter(n => /h[oó]a\s*đơn\s*$/i.test(n) && !chiHo.has(benKey(n)));
+      await syncList('hoaDonList');
+    }
+  }
 
   // Dọn dữ liệu hoá đơn lỗi/trùng trong Kho
   try {
@@ -612,26 +625,96 @@ function voucherHash(d) {
 async function savePayees() { return syncList('payees'); }
 async function saveChiHoList() { return syncList('chiHoList'); }
 
-function addChiHoOption(name) {
-  const clean = (name || '').trim();
-  if (!clean) return;
-  if (!STATE.chiHoList) STATE.chiHoList = [];
-  if (STATE.chiHoList.some(x => x.toLowerCase() === clean.toLowerCase())) {
-    showToast('Mục này đã có trong danh sách rồi');
-    return;
+/* ----- Danh sách chọn nhanh Người thụ hưởng (Chi hộ / Hoá đơn) và màu của từng mục ----- */
+const QUICK_LISTS = {
+  chiho: { key: 'chiHoList', field: 'chiHoList', label: 'Chi hộ', example: 'VD: Uniwave chi hộ' },
+  hoadon: { key: 'hoaDonList', field: 'hoaDonList', label: 'Hoá đơn', example: 'VD: Interstans hóa đơn' }
+};
+const TAG_PALETTE = {
+  blue:   { name: 'Xanh dương', bg: '#EFF6FF', border: '#3B82F6', text: '#1E40AF' },
+  green:  { name: 'Xanh lá',    bg: '#F0FDF4', border: '#22C55E', text: '#166534' },
+  teal:   { name: 'Xanh ngọc',  bg: '#F0FDFA', border: '#14B8A6', text: '#115E59' },
+  purple: { name: 'Tím',        bg: '#F5F3FF', border: '#8B5CF6', text: '#5B21B6' },
+  pink:   { name: 'Hồng',       bg: '#FDF2F8', border: '#EC4899', text: '#9D174D' },
+  red:    { name: 'Đỏ',         bg: '#FEF2F2', border: '#EF4444', text: '#991B1B' },
+  orange: { name: 'Cam',        bg: '#FFF7ED', border: '#F97316', text: '#9A3412' },
+  yellow: { name: 'Vàng',       bg: '#FEFCE8', border: '#EAB308', text: '#854D0E' },
+  gray:   { name: 'Xám',        bg: '#F8FAFC', border: '#94A3B8', text: '#334155' }
+};
+const TAG_DEFAULTS = ['blue', 'green', 'purple', 'orange', 'pink', 'teal', 'red', 'yellow'];
+
+// Mục chọn nhanh khớp với tên này (không phân biệt hoa/thường, khoảng trắng). null nếu không có.
+function findQuickTag(name) {
+  const k = benKey(name);
+  if (!k) return null;
+  for (const [type, cfg] of Object.entries(QUICK_LISTS)) {
+    const list = STATE[cfg.field] || [];
+    const idx = list.findIndex(x => benKey(x) === k);
+    if (idx !== -1) return { type, name: list[idx], index: idx };
   }
-  STATE.chiHoList.push(clean);
-  saveChiHoList();
-  showToast('✓ Đã thêm vào danh sách Chi hộ');
-  if (STATE.page === 'invoices' && document.getElementById('invoice-table-wrapper')) updateInvoiceTableView(true); else render();
+  return null;
+}
+function getTagColor(name) {
+  const k = benKey(name);
+  const saved = (STATE.tagColors || []).find(t => t.k === k);
+  if (saved && TAG_PALETTE[saved.color]) return { id: saved.color, ...TAG_PALETTE[saved.color] };
+  const tag = findQuickTag(name);
+  const id = tag ? TAG_DEFAULTS[(tag.index + (tag.type === 'hoadon' ? 1 : 0)) % TAG_DEFAULTS.length] : 'gray';
+  return { id, ...TAG_PALETTE[id] };
+}
+function setTagColor(name, color) {
+  const k = benKey(name);
+  STATE.tagColors = (STATE.tagColors || []).filter(t => t.k !== k);
+  STATE.tagColors.push({ k, color });
+  syncList('tag-colors');
 }
 
-function removeChiHoOption(name) {
-  if (!STATE.chiHoList) return;
-  STATE.chiHoList = STATE.chiHoList.filter(x => x !== name);
-  saveChiHoList();
-  showToast('✓ Đã xoá khỏi danh sách Chi hộ');
+function addQuickOption(type, name) {
+  const cfg = QUICK_LISTS[type];
+  const clean = (name || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return false;
+  const other = findQuickTag(clean);
+  if (other) {
+    showToast(other.type === type ? 'Mục này đã có trong danh sách rồi' : `Mục này đang nằm trong danh sách ${QUICK_LISTS[other.type].label}`);
+    return false;
+  }
+  STATE[cfg.field] = [...(STATE[cfg.field] || []), clean];
+  syncList(cfg.key);
+  showToast(`✓ Đã thêm vào danh sách ${cfg.label}`);
+  return true;
+}
+function removeQuickOption(type, name) {
+  const cfg = QUICK_LISTS[type];
+  STATE[cfg.field] = (STATE[cfg.field] || []).filter(x => x !== name);
+  syncList(cfg.key);
+  showToast(`✓ Đã xoá khỏi danh sách ${cfg.label}`);
   render();
+}
+// Giữ tên hàm cũ cho các chỗ khác đang gọi
+function addChiHoOption(name) { if (addQuickOption('chiho', name)) render(); }
+function removeChiHoOption(name) { removeQuickOption('chiho', name); }
+
+function renderQuickPickSelect(r, lockAttr) {
+  const cur = findQuickTag(r.beneficiaryName);
+  const opt = (n) => {
+    const c = getTagColor(n);
+    const sel = cur && cur.name === n ? 'selected' : '';
+    return `<option value="${escapeHtml(n)}" ${sel} style="background:${c.bg};color:${c.text};font-weight:600;">● ${escapeHtml(n)}</option>`;
+  };
+  const group = (type) => {
+    const list = STATE[QUICK_LISTS[type].field] || [];
+    return list.length ? `<optgroup label="${QUICK_LISTS[type].label}">${list.map(opt).join('')}</optgroup>` : '';
+  };
+  const c = cur ? getTagColor(cur.name) : null;
+  const style = c ? `border:1.5px solid ${c.border};background:${c.bg};color:${c.text};font-weight:600;` : 'border:1px solid var(--line);color:var(--ink-soft);background:var(--bg-card);';
+  return `<select class="inv-quick-select" data-invquick="${r.id}" ${lockAttr} style="width:100%;margin-top:4px;padding:3px 4px;border-radius:4px;font-size:11.5px;${style}">
+      <option value="">— Chọn nhanh người thụ hưởng —</option>
+      ${group('chiho')}${group('hoadon')}
+      <optgroup label="Thêm mới">
+        <option value="__add_chiho__">➕ Thêm mục Chi hộ mới...</option>
+        <option value="__add_hoadon__">➕ Thêm mục Hoá đơn mới...</option>
+      </optgroup>
+    </select>`;
 }
 
 function cleanOcrSpacedText(str) {
@@ -4857,20 +4940,12 @@ function renderInvoiceTableHtml(records, selected) {
             <td>${r.requesterName}</td>
             <td style="min-width:220px;max-width:320px;">
               ${(() => {
-                const isChiHo = (STATE.chiHoList || []).includes(r.beneficiaryName || '');
-                const chiHoStyle = isChiHo ? 'border:1.5px solid #3B82F6;background:#EFF6FF;color:#1E40AF;font-weight:600;' : lockTextareaStyle;
-                return `<textarea class="inv-beneficiary-area" data-invbeneficiary="${r.id}" rows="3" placeholder="Người thụ hưởng / Đơn vị bán" ${lockAttr} style="${chiHoStyle}" ${lockTitle}>${r.beneficiaryName || ''}</textarea>`;
+                const tag = findQuickTag(r.beneficiaryName);
+                const c = tag ? getTagColor(tag.name) : null;
+                const style = c ? `border:1.5px solid ${c.border};background:${c.bg};color:${c.text};font-weight:600;` : lockTextareaStyle;
+                return `<textarea class="inv-beneficiary-area" data-invbeneficiary="${r.id}" rows="3" placeholder="Người thụ hưởng / Đơn vị bán" ${lockAttr} style="${style}" ${lockTitle}>${escapeHtml(r.beneficiaryName || '')}</textarea>`;
               })()}
-              <select class="inv-chiho-select" data-invchiho="${r.id}" ${lockAttr} style="width:100%;margin-top:4px;padding:3px 4px;border-radius:4px;font-size:11px;border:1px solid var(--line);color:var(--ink-soft);background:var(--bg-card);">
-                <option value="">— Chọn nhanh Chi hộ —</option>
-                ${(STATE.chiHoList || []).map(c => `<option value="${c.replace(/"/g, '&quot;')}" ${c === r.beneficiaryName ? 'selected' : ''}>${c}</option>`).join('')}
-                <option value="__add_new__">➕ Thêm mục mới...</option>
-              </select>
-              <select class="inv-ben-select" data-invbenpick="${r.id}" ${lockAttr} style="width:100%;margin-top:4px;padding:3px 4px;border-radius:4px;font-size:11px;border:1px solid var(--line);color:var(--ink-soft);background:var(--bg-card);">
-                <option value="">— Chọn nhanh người thụ hưởng —</option>
-                ${r.beneficiaryName ? `<option value="${escapeHtml(r.beneficiaryName)}" selected>${escapeHtml(r.beneficiaryName)}</option>` : ''}
-                <option value="__type_new__">✏️ Nhập tên mới...</option>
-              </select>
+              ${renderQuickPickSelect(r, lockAttr)}
             </td>
             <td><span class="badge ${st.cls} badge-pill" title="${st.label}">${st.label}</span></td>
             <td style="white-space:nowrap;">
@@ -6324,23 +6399,35 @@ function renderSettings() {
       </div>
     </div>
 
-    <!-- CARD 4b: DANH SÁCH CHI HỘ (CHỈ ADMIN / TRƯỞNG NHÓM) -->
+    <!-- CARD 4b: DANH SÁCH CHỌN NHANH NGƯỜI THỤ HƯỞNG (CHI HỘ / HOÁ ĐƠN) -->
     <div class="form-card" style="width:100%;max-width:100%;margin-bottom:0;">
-      <h3 style="font-size:16px;margin-bottom:10px;">🔖 Danh sách gợi ý "Chi hộ" (Người thụ hưởng ở Kho Hoá đơn)</h3>
+      <h3 style="font-size:16px;margin-bottom:10px;">🔖 Danh sách chọn nhanh "Người thụ hưởng" (Kho Hoá đơn)</h3>
       <p style="font-size:13px;color:var(--ink-soft);margin-bottom:14px;line-height:1.5;">
-        Đây là các mục chọn nhanh hiện ra trong ô "Người thụ hưởng" ở Kho Hoá đơn (VD: Uniwave chi hộ, Năng động chi hộ, MTL chi hộ...). Bạn cũng có thể thêm mục mới ngay tại Kho Hoá đơn bằng cách chọn "➕ Thêm mục mới...".
+        Các mục này hiện trong ô "Chọn nhanh người thụ hưởng" ở Kho Hoá đơn. Bấm vào chấm màu để đổi màu của mục — hoá đơn được chọn mục nào sẽ tô màu đó, dễ nhìn và dễ lọc.
       </p>
-      <div style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;">
-        <input type="text" id="new-chiho-input" placeholder="VD: Uniwave chi hộ" style="flex:1 1 220px;padding:7px 10px;border:1px solid var(--line);border-radius:6px;font-size:13px;">
-        <button type="button" class="btn btn-teal btn-sm" id="add-chiho-btn">➕ Thêm</button>
-      </div>
-      <div style="display:flex;flex-wrap:wrap;gap:8px;">
-        ${(STATE.chiHoList && STATE.chiHoList.length > 0) ? STATE.chiHoList.map(c => `
-          <span style="display:inline-flex;align-items:center;gap:6px;background:#F0FDFA;border:1px solid #99F6E4;color:#0D9488;border-radius:999px;padding:4px 6px 4px 12px;font-size:12.5px;font-weight:600;">
-            ${c}
-            <button type="button" class="icon-btn" data-removechiho="${c.replace(/"/g, '&quot;')}" title="Xoá mục này" style="color:#E11D48;padding:0 4px;">✕</button>
-          </span>`).join('') : `<span style="font-size:13px;color:var(--ink-soft);">Chưa có mục nào. Thêm mục đầu tiên ở ô trên.</span>`}
-      </div>
+      ${Object.entries(QUICK_LISTS).map(([type, cfg]) => `
+        <div style="margin-bottom:18px;">
+          <h4 style="font-size:14px;font-weight:700;margin-bottom:8px;">${cfg.label}</h4>
+          <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+            <input type="text" id="new-${type}-input" placeholder="${cfg.example}" style="flex:1 1 220px;padding:7px 10px;border:1px solid var(--line);border-radius:6px;font-size:13px;">
+            <button type="button" class="btn btn-teal btn-sm" id="add-${type}-btn">➕ Thêm</button>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            ${(STATE[cfg.field] || []).length ? STATE[cfg.field].map(n => {
+              const c = getTagColor(n);
+              return `
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <span style="display:inline-flex;align-items:center;gap:6px;background:${c.bg};border:1.5px solid ${c.border};color:${c.text};border-radius:999px;padding:4px 6px 4px 12px;font-size:12.5px;font-weight:600;min-width:200px;">
+                  ${escapeHtml(n)}
+                  <button type="button" class="icon-btn" data-removequick="${type}" data-name="${escapeHtml(n)}" title="Xoá mục này" style="color:#E11D48;padding:0 4px;margin-left:auto;">✕</button>
+                </span>
+                <span style="display:inline-flex;gap:4px;">
+                  ${Object.entries(TAG_PALETTE).map(([id, p]) => `<button type="button" data-tagcolor="${id}" data-name="${escapeHtml(n)}" title="${p.name}" style="width:18px;height:18px;border-radius:50%;cursor:pointer;background:${p.border};border:${id === c.id ? '2px solid #0F172A' : '2px solid #fff'};box-shadow:0 0 0 1px #CBD5E1;padding:0;"></button>`).join('')}
+                </span>
+              </div>`;
+            }).join('') : `<span style="font-size:13px;color:var(--ink-soft);">Chưa có mục nào.</span>`}
+          </div>
+        </div>`).join('')}
     </div>
 
     <!-- CARD 5: EMAIL CẤU HÌNH (CHỈ ADMIN / TRƯỞNG NHÓM) -->
@@ -7694,21 +7781,20 @@ function attachHandlers() {
     });
   }
 
-  const addChiHoBtn = document.getElementById('add-chiho-btn');
-  const newChiHoInput = document.getElementById('new-chiho-input');
-  if (addChiHoBtn && newChiHoInput) {
-    const doAdd = () => {
-      const val = newChiHoInput.value;
-      if (!val || !val.trim()) return;
-      addChiHoOption(val);
-    };
-    addChiHoBtn.addEventListener('click', doAdd);
-    newChiHoInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); doAdd(); }
-    });
-  }
-  document.querySelectorAll('[data-removechiho]').forEach(el => el.addEventListener('click', () => {
-    removeChiHoOption(el.dataset.removechiho);
+  Object.keys(QUICK_LISTS).forEach(type => {
+    const btn = document.getElementById(`add-${type}-btn`);
+    const input = document.getElementById(`new-${type}-input`);
+    if (!btn || !input) return;
+    const doAdd = () => { if (addQuickOption(type, input.value)) render(); };
+    btn.addEventListener('click', doAdd);
+    input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); doAdd(); } });
+  });
+  document.querySelectorAll('[data-removequick]').forEach(el => el.addEventListener('click', () => {
+    removeQuickOption(el.dataset.removequick, el.dataset.name);
+  }));
+  document.querySelectorAll('[data-tagcolor]').forEach(el => el.addEventListener('click', () => {
+    setTagColor(el.dataset.name, el.dataset.tagcolor);
+    render();
   }));
 
   const saveCfgBtn = document.getElementById('save-cfg-btn');
@@ -8198,62 +8284,23 @@ function attachInvoiceTableHandlers() {
     el.addEventListener('blur', updateBen);
   });
 
-  document.querySelectorAll('[data-invchiho]').forEach(el => {
+  document.querySelectorAll('[data-invquick]').forEach(el => {
     el.addEventListener('change', () => {
-      const recId = el.dataset.invchiho;
-      const rec = STATE.invoices.find(r => r.id === recId);
-      if (!rec) return;
-
-      if (el.value === '__add_new__') {
-        const newName = (window.prompt('Nhập tên mục Chi hộ mới (VD: Uniwave chi hộ):') || '').trim();
-        if (!newName) { el.value = ''; return; }
-        rec.beneficiaryName = newName;
-        syncInvoiceRecordToDraftVouchers(rec).catch(() => {});
-        saveInvoices().catch(err => console.error(err));
-        addChiHoOption(newName); // lưu danh sách (nếu mới) + render lại
-        return;
-      }
-
-      if (!el.value) return;
-      rec.beneficiaryName = el.value;
-      syncInvoiceRecordToDraftVouchers(rec).catch(() => {});
-      saveInvoices(true).catch(err => console.error(err)); // chọn nhanh: gửi lên Cloud ngay
-      updateInvoiceTableView(true);
-      showToast('✓ Đã lưu: ' + el.value);
-    });
-  });
-
-  const showMore = document.getElementById('inv-show-more');
-  if (showMore) showMore.addEventListener('click', () => { STATE._invShowCount = (STATE._invShowCount || INV_PAGE_SIZE) + INV_PAGE_SIZE; updateInvoiceTableView(true); });
-  const showAll = document.getElementById('inv-show-all');
-  if (showAll) showAll.addEventListener('click', () => { STATE._invShowCount = 100000; updateInvoiceTableView(true); });
-
-  // Danh sách người thụ hưởng chỉ được nạp vào ô khi người dùng bấm vào (không tạo sẵn hàng chục nghìn lựa chọn)
-  const fillBenOptions = (el) => {
-    if (el.dataset.filled) return;
-    el.dataset.filled = '1';
-    const rec = STATE.invoices.find(r => r.id === el.dataset.invbenpick);
-    const cur = benKey(rec && rec.beneficiaryName);
-    el.innerHTML = '<option value="">— Chọn nhanh người thụ hưởng —</option>' +
-      getBeneficiaryGroups(getAccessibleInvoices(), false).map(b => `<option value="${escapeHtml(b.name)}" ${b.key === cur ? 'selected' : ''}>${escapeHtml(b.name)}</option>`).join('') +
-      '<option value="__type_new__">✏️ Nhập tên mới...</option>';
-  };
-  document.querySelectorAll('[data-invbenpick]').forEach(el => {
-    el.addEventListener('mousedown', () => fillBenOptions(el));
-    el.addEventListener('focus', () => fillBenOptions(el));
-    el.addEventListener('change', () => {
-      const rec = STATE.invoices.find(r => r.id === el.dataset.invbenpick);
+      const rec = STATE.invoices.find(r => r.id === el.dataset.invquick);
       if (!rec || !el.value) return;
       let name = el.value;
-      if (name === '__type_new__') {
-        name = (window.prompt('Nhập tên người thụ hưởng:', rec.beneficiaryName || '') || '').replace(/\s+/g, ' ').trim();
+      const addType = name === '__add_chiho__' ? 'chiho' : name === '__add_hoadon__' ? 'hoadon' : null;
+      if (addType) {
+        name = (window.prompt(`Nhập tên mục ${QUICK_LISTS[addType].label} mới (${QUICK_LISTS[addType].example}):`) || '').replace(/\s+/g, ' ').trim();
         if (!name) { el.value = ''; return; }
+        const existing = findQuickTag(name);
+        if (existing) name = existing.name; else addQuickOption(addType, name);
       }
       rec.beneficiaryName = name;
       syncInvoiceRecordToDraftVouchers(rec).catch(() => {});
-      saveInvoices(true).catch(err => console.error(err));
+      saveInvoices(true).catch(err => console.error(err)); // chọn nhanh: gửi lên Cloud ngay
       updateInvoiceTableView(true);
-      showToast('✓ Đã chọn người thụ hưởng: ' + name);
+      showToast('✓ Đã lưu: ' + name);
     });
   });
 
