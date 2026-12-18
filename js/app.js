@@ -65,6 +65,7 @@ const LOGO_DATA_URI = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAPAAAADwCAY
 const MAX_ATTACH_BYTES = 25 * 1024 * 1024; // 25MB limit per attachment
 
 let STATE = {
+  _invSort: (() => { try { return localStorage.getItem('cpc1_inv_sort') || 'uploaded_desc'; } catch (e) { return 'uploaded_desc'; } })(),
   documents: [],
   payees: [],
   chiHoList: [],
@@ -1882,6 +1883,8 @@ function recoverMissingInvoicesFromDocuments() {
         const rec = mkInvoiceRecord({
           // Mã cố định theo file/số hoá đơn: nhiều máy cùng khôi phục cũng chỉ ra 1 dòng
           id: 'inv_r_' + (attId || (doc.id + '_' + invNoStr)).replace(/[^A-Za-z0-9_]/g, '-'),
+          uploadedAt: doc.createdAt || new Date().toISOString(),
+          history: [{ at: new Date().toISOString(), action: 'Khôi phục từ phiếu', by: 'Hệ thống', details: `Tự tạo lại từ phiếu ${doc.docNo || ''}` }],
           date: it.date || doc.documentDate || '',
           seriesNo: seriesNo,
           invoiceNumber: invoiceNumber,
@@ -4859,26 +4862,41 @@ function getFilteredInvoices() {
       return false;
     });
   }
-  records.sort((a, b) => {
-    const getTs = r => {
-      if (r.uploadedAt) {
-        const t = new Date(r.uploadedAt).getTime();
-        if (!isNaN(t)) return t;
-      }
-      if (r.createdAt) {
-        const t = new Date(r.createdAt).getTime();
-        if (!isNaN(t)) return t;
-      }
-      if (r.date) {
-        const isoStr = typeof parseFormattedDateToIso === 'function' ? parseFormattedDateToIso(r.date) : r.date;
-        const t = new Date(isoStr).getTime();
-        if (!isNaN(t)) return t;
-      }
-      return 0;
-    };
-    return getTs(b) - getTs(a);
-  });
-  return records;
+  return sortInvoices(records, STATE._invSort || 'uploaded_desc');
+}
+
+const INV_SORTS = [
+  { key: 'uploaded_desc', label: 'Mới nhập nhất' },
+  { key: 'uploaded_asc', label: 'Nhập cũ nhất' },
+  { key: 'date_desc', label: 'Ngày lập mới nhất' },
+  { key: 'date_asc', label: 'Ngày lập cũ nhất' },
+  { key: 'amount_desc', label: 'Số tiền lớn → nhỏ' }
+];
+function invDateTs(r) {
+  if (!r.date) return 0;
+  const iso = typeof parseFormattedDateToIso === 'function' ? parseFormattedDateToIso(r.date) : r.date;
+  const t = new Date(iso || r.date).getTime();
+  return isNaN(t) ? 0 : t;
+}
+// Thời điểm nhập vào Kho. Hoá đơn được tự khôi phục từ phiếu trước đây bị ghi giờ khôi phục (nên nhảy lên đầu
+// như mới nhập) -> nếu đã có phiếu chứa hoá đơn lập sớm hơn thì lấy theo phiếu đó.
+function invUploadTs(r) {
+  let t = new Date(r.uploadedAt || 0).getTime() || 0;
+  for (const d of (candidateDocsForInvoice(r) || [])) {
+    const items = [...(d.items || []), ...(d.spentItems || [])];
+    if (!items.some(it => matchInvoiceRecordWithDocItem(r, it.invoiceNo, it.attachmentId))) continue;
+    const dt = new Date(d.createdAt || 0).getTime();
+    if (dt && (!t || dt < t)) t = dt;
+  }
+  return t || invDateTs(r);
+}
+function sortInvoices(records, mode) {
+  const key = {
+    uploaded_desc: r => -invUploadTs(r), uploaded_asc: r => invUploadTs(r),
+    date_desc: r => -invDateTs(r), date_asc: r => invDateTs(r),
+    amount_desc: r => -(Number(r.amount) || 0)
+  }[mode] || (r => -invUploadTs(r));
+  return records.map(r => [key(r), r]).sort((x, y) => x[0] - y[0]).map(x => x[1]);
 }
 
 const INV_PAGE_SIZE = 100;
@@ -5069,6 +5087,9 @@ function renderInvoices() {
         <option value="all">Tất cả người thụ hưởng</option>
         ${unnamedCount ? `<option value="__none__" ${beneficiaryFilter === '__none__' ? 'selected' : ''}>⚠️ Chưa có người thụ hưởng (${unnamedCount})</option>` : ''}
         ${allBeneficiaries.map(b => `<option value="${escapeHtml(b.key)}" ${beneficiaryFilter === b.key ? 'selected' : ''}>${escapeHtml(b.name)} (${b.count})</option>`).join('')}
+      </select>
+      <select id="filter-inv-sort" title="Sắp xếp" style="flex:1 1 0;min-width:0;font-weight:600;">
+        ${INV_SORTS.map(s => `<option value="${s.key}" ${(STATE._invSort || 'uploaded_desc') === s.key ? 'selected' : ''}>↕ ${s.label}</option>`).join('')}
       </select>
       <select id="filter-inv-status" style="flex:1 1 0;min-width:0;">
         <option value="all">Tất cả trạng thái</option>
@@ -7715,6 +7736,13 @@ function attachHandlers() {
       render();
     });
   }
+
+  const fsort = document.getElementById('filter-inv-sort');
+  if (fsort) fsort.addEventListener('change', e => {
+    STATE._invSort = e.target.value;
+    try { localStorage.setItem('cpc1_inv_sort', STATE._invSort); } catch (err) {}
+    updateInvoiceTableView();
+  });
 
   const fis = document.getElementById('filter-inv-status');
   if (fis) fis.addEventListener('change', e => { STATE._invStatusFilter = e.target.value; updateInvoiceTableView(); });
