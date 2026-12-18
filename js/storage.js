@@ -21,22 +21,40 @@
   let isSupabaseReady = false;
   let anonSignInAttempted = false;
 
+  // Promise hoàn tất khi đã có phiên đăng nhập Supabase. Mọi thao tác đọc/ghi Cloud phải chờ nó,
+  // nếu không lần đọc đầu tiên có thể trả về rỗng và bị hiểu nhầm là "Cloud không có dữ liệu".
+  let authReady = Promise.resolve();
+
   function ensureAnonSession() {
     if (!supabaseClient || anonSignInAttempted) return;
     anonSignInAttempted = true;
-    supabaseClient.auth.getSession().then(({ data }) => {
-      if (data && data.session) {
-        console.log('✓ [CPC1] Đã có phiên đăng nhập, user id:', data.session.user.id);
-        return;
-      }
-      supabaseClient.auth.signInAnonymously().then(({ data, error }) => {
+    const job = (async () => {
+      try {
+        const { data } = await supabaseClient.auth.getSession();
+        if (data && data.session) return;
+        const { error } = await supabaseClient.auth.signInAnonymously();
         if (error) {
           console.warn('[CPC1] Đăng nhập ẩn danh thất bại (kiểm tra Anonymous Sign-Ins đã bật trong Supabase Auth chưa):', error.message);
-        } else {
-          console.log('✓ [CPC1] Đã xác thực ẩn danh, user id:', data.user && data.user.id);
         }
-      });
-    });
+      } catch (e) {
+        console.warn('[CPC1] Lỗi khởi tạo phiên Supabase:', e.message || e);
+      }
+    })();
+    authReady = withTimeout(job, 8000, null);
+  }
+
+  function withTimeout(promise, ms, fallback) {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise(resolve => { timer = setTimeout(() => resolve(fallback), ms); })
+    ]).finally(() => clearTimeout(timer));
+  }
+
+  // So sánh mốc thời gian không phụ thuộc cách viết ("Z" hay "+00:00")
+  function normStamp(ts) {
+    const n = Date.parse(ts);
+    return isNaN(n) ? String(ts || '') : String(n);
   }
 
   function initSupabase() {
@@ -89,7 +107,84 @@
     return dbPromise;
   }
 
+  // Khoá chỉ có ý nghĩa trên máy này (mốc đồng bộ), không đưa vào file sao lưu / không đẩy lên Cloud
+  const isInternalKey = k => k.startsWith('base:') || k === 'pending-vouchers';
+
   const StorageEngine = {
+    // ===== Đọc/ghi Cloud có báo kết quả rõ ràng (dùng cho cơ chế gộp dữ liệu trong app.js) =====
+    // ok=false  : KHÔNG đọc được (mất mạng...) — tuyệt đối không được coi là "Cloud trống".
+    // value=null: đọc được, Cloud thật sự chưa có mục này.
+    async cloudRead(key) {
+      if (!this.isFirebaseConnected()) return { ok: false };
+      try {
+        await authReady;
+        const res = await withTimeout(
+          supabaseClient.from(TABLE_STORE).select('value, updated_at').eq('key', key).maybeSingle(),
+          20000, { error: { message: 'Quá thời gian chờ' } });
+        if (res.error) throw res.error;
+        const row = res.data;
+        const empty = !row || row.value === undefined || row.value === null || row.value === '';
+        return { ok: true, exists: !!row, value: empty ? null : row.value, stamp: row ? row.updated_at : null };
+      } catch (err) {
+        console.warn(`[CPC1 Cloud] Read "${key}" error:`, err.message || err);
+        return { ok: false };
+      }
+    },
+
+    // Chỉ ghi nếu Cloud vẫn đúng là bản vừa đọc (prev). Nếu người khác vừa ghi xen vào -> conflict=true,
+    // bên gọi phải đọc lại, gộp lại rồi ghi tiếp. force=true: ghi thẳng.
+    async cloudWrite(key, value, prev, force = false) {
+      if (!this.isFirebaseConnected()) return { ok: false };
+      const row = { value, updated_at: new Date().toISOString() };
+      try {
+        await authReady;
+        const table = supabaseClient.from(TABLE_STORE);
+        if (force || (prev && prev.exists && !prev.stamp)) {
+          const { error } = await table.upsert({ key, ...row }, { onConflict: 'key' });
+          if (error) throw error;
+        } else if (prev && prev.exists) {
+          const { data, error } = await table.update(row).eq('key', key).eq('updated_at', prev.stamp).select('key, updated_at');
+          if (error) throw error;
+          if (!data || data.length === 0) return { ok: false, conflict: true };
+          row.updated_at = data[0].updated_at || row.updated_at;
+        } else {
+          const { error } = await table.insert({ key, ...row });
+          if (error && error.code === '23505') return { ok: false, conflict: true };
+          if (error) throw error;
+        }
+        return { ok: true, stamp: row.updated_at };
+      } catch (err) {
+        console.warn(`[CPC1 Cloud] Write "${key}" error:`, err.message || err);
+        return { ok: false };
+      }
+    },
+
+    async getLocal(key) {
+      const db = await openDB();
+      const legacy = () => localStorage.getItem('cpc1_' + key);
+      if (!db) return legacy();
+      return new Promise(resolve => {
+        try {
+          const req = db.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).get(key);
+          req.onsuccess = () => resolve(req.result && req.result.value != null ? req.result.value : legacy());
+          req.onerror = () => resolve(legacy());
+        } catch (e) { resolve(legacy()); }
+      });
+    },
+
+    // Những mã trong danh sách đã có trên Cloud (chỉ hỏi mã, không tải nội dung). null = không hỏi được.
+    async cloudExisting(keys) {
+      if (!this.isFirebaseConnected()) return null;
+      await authReady;
+      const found = new Set();
+      for (let i = 0; i < keys.length; i += 50) {
+        const { data, error } = await supabaseClient.from(TABLE_STORE).select('key').in('key', keys.slice(i, i + 50));
+        if (error) return null;
+        (data || []).forEach(r => found.add(r.key));
+      }
+      return found;
+    },
+
     // Giữ nguyên tên hàm "isFirebaseConnected" để tương thích ngược với app.js,
     // dù thực chất giờ đang kiểm tra kết nối Supabase.
     isFirebaseConnected() {
@@ -99,6 +194,7 @@
     async _getCloud(key) {
       if (!this.isFirebaseConnected()) return null;
       try {
+        await authReady;
         const { data, error } = await supabaseClient
           .from(TABLE_STORE)
           .select('value')
@@ -206,6 +302,7 @@
       //    1MB/tài liệu như Firestore nên KHÔNG cần chia nhỏ (chunk) như trước.
       if (this.isFirebaseConnected()) {
         try {
+          await authReady;
           const { error } = await supabaseClient
             .from(TABLE_STORE)
             .upsert({ key, value, updated_at: new Date().toISOString() }, { onConflict: 'key' });
@@ -246,146 +343,175 @@
       return true;
     },
 
-    // Lắng nghe thay đổi thời gian thực cho các key đơn lẻ (users, invoices, payees, trash...)
-    listenRealtime(keys, callback) {
+    // Theo dõi các danh sách dùng chung (users, invoices, payees, trash...). Chỉ BÁO "mục này đã đổi"
+    // kèm mốc thời gian; app.js tự đọc lại bản mới nhất rồi gộp. Không dùng nội dung trong sự kiện vì
+    // Supabase Realtime cắt bỏ nội dung khi bản ghi lớn (kho hoá đơn), khiến máy khác không nhận được.
+    // Ngoài realtime còn tự hỏi lại khi quay lại tab / có mạng lại / mỗi 60 giây.
+    watchKeys(keys, callback) {
       if (!this.isFirebaseConnected()) return () => {};
       const channels = [];
       keys.forEach(k => {
         try {
-          const channel = supabaseClient
+          channels.push(supabaseClient
             .channel('cpc1_store_' + k)
             .on('postgres_changes',
               { event: '*', schema: 'public', table: TABLE_STORE, filter: `key=eq.${k}` },
-              (payload) => {
-                const row = payload.new;
-                if (row && row.value !== undefined && row.value !== null && row.value !== '') {
-                  this._setLocal(k, row.value).catch(() => {});
-                  callback(k, row.value);
-                }
-              })
-            .subscribe();
-          channels.push(channel);
+              (payload) => { if (payload.new && payload.eventType !== 'DELETE') callback(k, normStamp(payload.new.updated_at)); })
+            .subscribe());
         } catch (e) {
           console.warn(`[CPC1 Cloud] Listener attach failed for "${k}":`, e);
         }
       });
-      return () => channels.forEach(ch => { try { supabaseClient.removeChannel(ch); } catch (e) {} });
+      const check = async () => {
+        if (document.hidden) return;
+        try {
+          await authReady;
+          const { data, error } = await supabaseClient.from(TABLE_STORE).select('key, updated_at').in('key', keys);
+          if (!error) (data || []).forEach(r => callback(r.key, normStamp(r.updated_at)));
+        } catch (e) {}
+      };
+      document.addEventListener('visibilitychange', check);
+      window.addEventListener('focus', check);
+      window.addEventListener('online', check);
+      const timer = setInterval(check, 60000);
+      return () => {
+        clearInterval(timer);
+        channels.forEach(ch => { try { supabaseClient.removeChannel(ch); } catch (e) {} });
+      };
     },
+    normStamp,
 
-    // Lưu 1 phiếu tài chính đơn lẻ lên bảng cpc1_vouchers_list
-    // Trả về true nếu ghi lên Cloud thành công, false nếu thất bại (mất mạng, lỗi tạm thời...).
-    // QUAN TRỌNG: bên gọi (app.js) phải dựa vào giá trị trả về này để quyết định có đánh dấu
-    // "đã đồng bộ" hay không — tránh trường hợp ghi thất bại nhưng vẫn bị coi là đã lưu xong,
-    // khiến phiếu không bao giờ được gửi lại lên Cloud.
-    async saveVoucherCloud(docObj) {
-      if (!this.isFirebaseConnected() || !docObj || !docObj.id) return false;
+    // ===== PHIẾU: mỗi phiếu 1 dòng trong bảng cpc1_vouchers_list =====
+    _vRows: new Map(),    // id -> { data, stamp } bản Cloud mới nhất mà máy này biết
+    _vTouched: new Map(), // id -> thời điểm (đồng hồ máy này) vừa ghi/xoá/nhận sự kiện, để bỏ qua kết quả đọc cũ về trễ
+    _vLoaded: false,
+
+    // Trả về: { ok:true } | { conflict: dữ liệu mới trên Cloud } | { gone:true } (người khác đã xoá) | { ok:false }
+    async saveVoucherCloud(docObj, force = false) {
+      if (!this.isFirebaseConnected() || !docObj || !docObj.id) return { ok: false };
+      const id = docObj.id;
       try {
-        const copy = Object.assign({}, docObj);
-        if (Array.isArray(copy.attachments)) {
-          copy.attachments = copy.attachments.map(a => {
-            if (!a) return a;
-            const { dataUrl, fileDataUrl, content, ...rest } = a;
-            return rest;
-          });
+        await authReady;
+        const row = { data: docObj, updated_at: new Date().toISOString() };
+        const known = this._vRows.get(id);
+        if (!force && known && known.stamp) {
+          const { data, error } = await supabaseClient.from(TABLE_VOUCHERS)
+            .update(row).eq('id', id).eq('updated_at', known.stamp).select('id, updated_at');
+          if (error) throw error;
+          if (!data || data.length === 0) {
+            const cur = await supabaseClient.from(TABLE_VOUCHERS).select('id, data, updated_at').eq('id', id).maybeSingle();
+            if (cur.error) throw cur.error;
+            this._vTouched.set(id, Date.now());
+            if (!cur.data) { this._vRows.delete(id); return { ok: false, gone: true }; }
+            this._vRows.set(id, { data: cur.data.data, stamp: cur.data.updated_at });
+            return { ok: false, conflict: JSON.parse(JSON.stringify(cur.data.data)) };
+          }
+          row.updated_at = data[0].updated_at || row.updated_at;
+        } else {
+          const { error } = await supabaseClient.from(TABLE_VOUCHERS).upsert({ id, ...row }, { onConflict: 'id' });
+          if (error) throw error;
         }
-        const { error } = await supabaseClient
-          .from(TABLE_VOUCHERS)
-          .upsert({ id: docObj.id, data: copy, updated_at: new Date().toISOString() }, { onConflict: 'id' });
-        if (error) throw error;
-        return true;
+        this._vRows.set(id, { data: JSON.parse(JSON.stringify(docObj)), stamp: row.updated_at });
+        this._vTouched.set(id, Date.now());
+        return { ok: true };
       } catch (err) {
-        console.warn(`[CPC1 Cloud] Error saving voucher ${docObj.id}:`, err.message || err);
-        return false;
+        console.warn(`[CPC1 Cloud] Error saving voucher ${id}:`, err.message || err);
+        return { ok: false };
       }
     },
 
     async deleteVoucherCloud(docId) {
-      if (!this.isFirebaseConnected() || !docId) return;
+      if (!this.isFirebaseConnected() || !docId) return false;
       try {
-        await supabaseClient.from(TABLE_VOUCHERS).delete().eq('id', docId);
+        await authReady;
+        const { error } = await supabaseClient.from(TABLE_VOUCHERS).delete().eq('id', docId);
+        if (error) throw error;
+        this._vRows.delete(docId);
+        this._vTouched.set(docId, Date.now());
+        return true;
       } catch (err) {
         console.warn(`[CPC1 Cloud] Error deleting voucher ${docId}:`, err.message || err);
+        return false;
       }
     },
 
-    // Lắng nghe thời gian thực TOÀN BỘ danh sách phiếu — tương đương onSnapshot(collection) bên Firestore
+    // Bản sao danh sách phiếu Cloud mới nhất đang biết (null nếu chưa tải được lần nào)
+    cloudVouchers() {
+      return this._vLoaded ? Array.from(this._vRows.values()).map(r => JSON.parse(JSON.stringify(r.data))) : null;
+    },
+
     listenVouchersRealtime(callback) {
       if (!this.isFirebaseConnected()) return () => {};
-      const currentVouchers = new Map();
-      try {
-        // Tải toàn bộ danh sách phiếu từ Cloud. Dùng cho lần tải đầu tiên VÀ để tự "đồng bộ lại"
-        // khi Realtime bị đứt kết nối âm thầm (máy ngủ, mạng chập chờn...) — lúc đó sự kiện thay đổi
-        // bị bỏ lỡ và máy sẽ hiển thị dữ liệu cũ cho đến khi F5.
-        const stamps = new Map(); // id -> updated_at, để lần đồng bộ lại chỉ tải phiếu THỰC SỰ thay đổi
-        let refreshing = false;
-        const fullLoad = () => {
-          supabaseClient.from(TABLE_VOUCHERS).select('id, data, updated_at').then(({ data, error }) => {
-            refreshing = false;
-            if (error) { console.warn('[CPC1 Cloud] Vouchers load error:', error.message); return; }
-            currentVouchers.clear(); stamps.clear();
-            (data || []).forEach(row => { currentVouchers.set(row.id, row.data); stamps.set(row.id, row.updated_at); });
-            callback(Array.from(currentVouchers.values()), []);
-          }, () => { refreshing = false; });
-        };
-        // Đồng bộ lại NHẸ: chỉ hỏi Cloud danh sách (id + thời điểm sửa) — vài KB — rồi chỉ tải về
-        // những phiếu có thay đổi. Không tải lại toàn bộ dữ liệu mỗi lần (tiết kiệm băng thông).
-        const refreshAll = () => {
-          if (refreshing) return;
-          refreshing = true;
-          if (stamps.size === 0) { fullLoad(); return; }
-          supabaseClient.from(TABLE_VOUCHERS).select('id, updated_at').then(({ data, error }) => {
-            if (error) { refreshing = false; console.warn('[CPC1 Cloud] Vouchers refresh error:', error.message); return; }
-            const remote = new Map((data || []).map(r => [r.id, r.updated_at]));
-            const changedIds = [];
-            remote.forEach((ts, id) => { if (stamps.get(id) !== ts) changedIds.push(id); });
-            let removed = false;
-            Array.from(currentVouchers.keys()).forEach(id => {
-              if (!remote.has(id)) { currentVouchers.delete(id); stamps.delete(id); removed = true; }
-            });
-            if (changedIds.length === 0) {
-              refreshing = false;
-              if (removed) callback(Array.from(currentVouchers.values()), []);
-              return;
-            }
-            if (changedIds.length > 40) { fullLoad(); return; }
-            supabaseClient.from(TABLE_VOUCHERS).select('id, data, updated_at').in('id', changedIds).then(({ data: rows, error: e2 }) => {
-              refreshing = false;
-              if (e2) { console.warn('[CPC1 Cloud] Vouchers refresh error:', e2.message); return; }
-              (rows || []).forEach(row => { currentVouchers.set(row.id, row.data); stamps.set(row.id, row.updated_at); });
-              callback(Array.from(currentVouchers.values()), []);
-            }, () => { refreshing = false; });
-          }, () => { refreshing = false; });
-        };
-        refreshAll();
-        if (!this._voucherResyncBound) {
-          this._voucherResyncBound = true;
-          document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAll(); });
-          window.addEventListener('focus', refreshAll);
-          window.addEventListener('online', refreshAll);
-          setInterval(() => { if (!document.hidden) refreshAll(); }, 60000);
-        }
+      const rows = this._vRows, touched = this._vTouched;
+      let refreshing = false;
+      const fire = () => callback(this.cloudVouchers());
 
+      // Đồng bộ lại NHẸ: chỉ hỏi danh sách mã + thời điểm sửa, rồi chỉ tải những phiếu có thay đổi.
+      const refreshAll = async () => {
+        if (refreshing) return;
+        refreshing = true;
+        const startedAt = Date.now();
+        const stale = id => (touched.get(id) || 0) >= startedAt; // vừa đổi sau khi bắt đầu hỏi -> kết quả này đã cũ
+        try {
+          await authReady;
+          const first = !this._vLoaded;
+          const { data, error } = await supabaseClient.from(TABLE_VOUCHERS).select(first ? 'id, data, updated_at' : 'id, updated_at');
+          if (error) throw error;
+          const remote = new Map((data || []).map(r => [r.id, r]));
+          let changed = first;
+          Array.from(rows.keys()).forEach(id => {
+            if (!remote.has(id) && !stale(id)) { rows.delete(id); changed = true; }
+          });
+          let fetched = data || [];
+          if (!first) {
+            const ids = fetched.filter(r => !stale(r.id) && normStamp((rows.get(r.id) || {}).stamp) !== normStamp(r.updated_at)).map(r => r.id);
+            fetched = [];
+            for (let i = 0; i < ids.length; i += 40) {
+              const part = await supabaseClient.from(TABLE_VOUCHERS).select('id, data, updated_at').in('id', ids.slice(i, i + 40));
+              if (part.error) throw part.error;
+              fetched.push(...(part.data || []));
+            }
+          }
+          fetched.forEach(r => {
+            if (stale(r.id)) return;
+            rows.set(r.id, { data: r.data, stamp: r.updated_at });
+            changed = true;
+          });
+          this._vLoaded = true;
+          if (changed) fire();
+        } catch (e) {
+          console.warn('[CPC1 Cloud] Vouchers refresh error:', e.message || e);
+        } finally { refreshing = false; }
+      };
+
+      refreshAll();
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAll(); });
+      window.addEventListener('focus', refreshAll);
+      window.addEventListener('online', refreshAll);
+      setInterval(() => { if (!document.hidden) refreshAll(); }, 60000);
+
+      try {
         const channel = supabaseClient
           .channel('cpc1_vouchers_realtime')
           .on('postgres_changes', { event: '*', schema: 'public', table: TABLE_VOUCHERS }, (payload) => {
-            // Supabase Realtime chỉ bắn sự kiện khi Postgres THẬT SỰ ghi xong (không có khái niệm
-            // "pending write" như Firestore) nên bản thân cơ chế này không tự lặp lại vô hạn.
             if (payload.eventType === 'DELETE') {
-              const oldId = payload.old && payload.old.id;
-              const oldData = (payload.old && payload.old.data) || null;
-              currentVouchers.delete(oldId); stamps.delete(oldId);
-              callback(Array.from(currentVouchers.values()), [{ type: 'removed', doc: oldData, id: oldId }]);
+              const id = payload.old && payload.old.id;
+              if (!id || !rows.has(id)) return;
+              // Có thể phiếu vừa được khôi phục ngay sau đó -> hỏi lại Cloud thay vì tin sự kiện đến trễ
+              if (Date.now() - (touched.get(id) || 0) < 5000) { setTimeout(refreshAll, 300); return; }
+              rows.delete(id); touched.set(id, Date.now());
             } else {
-              currentVouchers.set(payload.new.id, payload.new.data); stamps.set(payload.new.id, payload.new.updated_at);
-              callback(Array.from(currentVouchers.values()), [{
-                type: payload.eventType === 'INSERT' ? 'added' : 'modified',
-                doc: payload.new.data,
-                id: payload.new.id
-              }]);
+              const n = payload.new || {};
+              if (!n.id) return;
+              if (!n.data) { setTimeout(refreshAll, 300); return; } // nội dung bị cắt do quá lớn
+              const cur = rows.get(n.id);
+              if (cur && normStamp(cur.stamp) === normStamp(n.updated_at)) return; // chính bản mình vừa ghi
+              if (Date.now() - (touched.get(n.id) || 0) < 5000) { setTimeout(refreshAll, 300); return; }
+              rows.set(n.id, { data: n.data, stamp: n.updated_at }); touched.set(n.id, Date.now());
             }
+            if (this._vLoaded) fire();
           })
           .subscribe();
-
         return () => { try { supabaseClient.removeChannel(channel); } catch (e) {} };
       } catch (e) {
         console.warn('[CPC1 Cloud] Vouchers listener attach failed:', e);
@@ -402,7 +528,7 @@
           const req = store.getAll();
           req.onsuccess = () => {
             const result = {};
-            (req.result || []).forEach(item => { result[item.key] = item.value; });
+            (req.result || []).forEach(item => { if (!isInternalKey(item.key)) result[item.key] = item.value; });
             resolve(JSON.stringify(result, null, 2));
           };
           req.onerror = (e) => reject(e);
@@ -422,6 +548,7 @@
     async importAll(jsonStr) {
       try {
         const data = JSON.parse(jsonStr);
+        Object.keys(data).forEach(k => { if (isInternalKey(k)) delete data[k]; });
         const db = await openDB();
         if (db) {
           const tx = db.transaction(STORE_NAME, 'readwrite');

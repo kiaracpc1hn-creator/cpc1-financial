@@ -84,78 +84,286 @@ function uid(p = 'id') {
 
 
 /* ===================== STORAGE & SEEDS ===================== */
-async function loadAll() {
-  try {
-    const r = await window.storage.get('documents');
-    STATE.documents = r ? JSON.parse(r.value) : [];
-    let updated = false;
-    for (const d of STATE.documents) {
-      if (d.type === 'advance') {
-        d.formCode = 'BM 03/KT –CPC1HN';
-        d.formVersionDate = '18/05/2023';
-        updated = true;
-      }
-      if (!d.docNo) {
-        d.docNo = generateRandomVoucherCode(d.type);
-        updated = true;
-      }
-      if (!d.group || d.group === 'Không') {
-        const resolved = getDocGroup(d);
-        if (resolved && resolved !== 'Không') {
-          d.group = resolved;
-          updated = true;
-        }
+/* ===================== ĐỒNG BỘ NHIỀU MÁY =====================
+   Nguyên tắc chung (gộp 3 bên): mỗi máy nhớ "bản gốc" = bản Cloud gần nhất mà nó biết.
+   Khi lưu hoặc nhận dữ liệu mới, so sánh: bản gốc / bản trên máy / bản Cloud hiện tại.
+     - Mục có trong bản gốc nhưng Cloud không còn  -> người khác đã XOÁ  -> máy này cũng bỏ.
+     - Mục có trong bản gốc nhưng máy này không còn -> mình vừa XOÁ      -> xoá trên Cloud.
+     - Mục không có trong bản gốc                   -> vừa được THÊM MỚI -> giữ lại.
+     - Mục bị sửa: ai sửa ô nào thì giữ ô đó.                                              */
+const recId = x => (x && x.id) ? x.id : 'j:' + canonJson(x);
+const SYNC_LISTS = {
+  'payees': { field: 'payees', id: recId },
+  // Nội dung chữ của PDF (rawText) rất nặng nên tách sang danh sách riêng 'invoice-texts': khi sửa 1 ô của
+  // hoá đơn, web chỉ gửi phần thông tin gọn, không gửi lại chữ của toàn bộ PDF.
+  'invoices': { field: 'invoices', id: recId, clean: x => { if (!x || !x.rawText) return x; const { rawText, ...rest } = x; return rest; } },
+  'invoice-texts': { field: 'invoiceTexts', id: recId, append: true },
+  'trash': { field: 'trash', id: recId, clean: x => sanitizeVoucherForHash(x) },
+  'users': { field: 'users', id: recId, append: true },
+  'chiHoList': { field: 'chiHoList', id: x => String(x).trim().toLowerCase(), append: true },
+  'deleted-user-keys': { field: 'deletedUserKeys', id: x => String(x), append: true },
+  'purged-invoices': { field: 'purgedInvoices', id: recId, append: true }
+};
+const _listBase = {};          // key -> chuỗi JSON bản gốc (null = chưa biết)
+const _listStamp = {};         // key -> mốc thời gian của bản Cloud đang giữ
+const _listRawStamp = {};      // key -> mốc thời gian đúng như Cloud trả về (dùng để ghi có kiểm tra)
+const _listQueue = {};         // key -> hàng đợi, mỗi danh sách chỉ xử lý 1 việc tại 1 thời điểm
+const _listDirty = new Set();  // danh sách có thay đổi chưa gửi được lên Cloud
+
+// JSON với thứ tự khoá cố định — Postgres (jsonb) tự sắp xếp lại khoá nên không thể so chuỗi thường
+function canonJson(v) {
+  if (v === undefined) return 'null';
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return '[' + v.map(canonJson).join(',') + ']';
+  return '{' + Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => JSON.stringify(k) + ':' + canonJson(v[k])).join(',') + '}';
+}
+
+function parseList(str) {
+  try { const v = JSON.parse(str); return Array.isArray(v) ? v : null; } catch (e) { return null; }
+}
+
+// Gộp 1 bản ghi theo từng ô, sửa TRỰC TIẾP trên object của máy này (để form/cửa sổ đang mở không bị lạc)
+function mergeRecordInto(local, base, cloud) {
+  new Set([...Object.keys(local), ...Object.keys(cloud)]).forEach(k => {
+    const l = canonJson(local[k]), c = canonJson(cloud[k]);
+    if (l === c) return;
+    const localChanged = !base || l !== canonJson(base[k]);
+    if (k === 'history' && localChanged && Array.isArray(local[k]) && Array.isArray(cloud[k])) {
+      const seen = new Set(local[k].map(canonJson)); // nhật ký: giữ đủ sự kiện của cả hai bên
+      cloud[k].forEach(h => { if (!seen.has(canonJson(h))) local[k].push(h); });
+      local[k].sort((x, y) => new Date(x.at || 0) - new Date(y.at || 0));
+    } else if (!localChanged) {
+      if (cloud[k] === undefined) delete local[k]; else local[k] = cloud[k];
+    }
+  });
+  return local;
+}
+
+function mergeLists(cfg, baseArr, localArr, cloudArr) {
+  const toMap = arr => { const m = new Map(); (arr || []).forEach(x => { if (x == null) return; const id = cfg.id(x); if (!m.has(id)) m.set(id, x); }); return m; };
+  const base = toMap(baseArr), local = toMap(localArr), cloud = toMap(cloudArr);
+  const out = [], added = [];
+  cloud.forEach((c, id) => {
+    const l = local.get(id);
+    if (l === undefined) { if (!base.has(id)) out.push(c); return; }
+    if (typeof c !== 'object') { out.push(l); return; }
+    const b = base.get(id);
+    if (b) out.push(mergeRecordInto(l, b, c));
+    else out.push(mergeRecordInto(l, l, c)); // chưa biết bản gốc -> tin Cloud
+  });
+  local.forEach((l, id) => { if (!cloud.has(id) && !base.has(id)) added.push(l); });
+  return cfg.append ? [...out, ...added] : [...added, ...out];
+}
+
+function listJson(key) {
+  const cfg = SYNC_LISTS[key];
+  const arr = STATE[cfg.field] || [];
+  return JSON.stringify(cfg.clean ? arr.map(cfg.clean) : arr);
+}
+function cacheListLocally(key) {
+  const jobs = [window.storage._setLocal(key, listJson(key))];
+  if (_listBase[key] != null) jobs.push(window.storage._setLocal('base:' + key, _listBase[key]));
+  return Promise.all(jobs).catch(() => {});
+}
+
+// Gộp bản Cloud vừa đọc vào STATE. Trả về true nếu dữ liệu trên máy có thay đổi.
+function applyCloudList(key, value, stamp) {
+  const cfg = SYNC_LISTS[key];
+  const cloudArr = parseList(value);
+  if (!cloudArr) { console.warn(`[CPC1] Dữ liệu "${key}" trên Cloud không hợp lệ, bỏ qua`); return false; }
+  const before = canonJson(JSON.parse(listJson(key)));
+  const oldDeleted = key === 'deleted-user-keys' ? new Set(STATE.deletedUserKeys || []) : null;
+
+  const merged = mergeLists(cfg, parseList(_listBase[key]), STATE[cfg.field], cloudArr);
+  _listBase[key] = value;
+  _listStamp[key] = window.storage.normStamp(stamp);
+  _listRawStamp[key] = stamp;
+  STATE[cfg.field] = merged;
+  if (key === 'invoices' || key === 'invoice-texts') attachInvoiceTexts();
+
+  if (oldDeleted) {
+    // Tài khoản được thêm lại ở máy khác: trả lại vào danh sách nếu trước đó bị lọc vì nằm trong "đã xoá"
+    const nowDeleted = new Set(STATE.deletedUserKeys);
+    const have = new Set(STATE.users.map(u => u.id));
+    (parseList(_listBase['users']) || []).forEach(u => {
+      const ks = userDeletedKeys(u);
+      if (!have.has(u.id) && ks.some(k => oldDeleted.has(k)) && !ks.some(k => nowDeleted.has(k))) STATE.users.push(u);
+    });
+  }
+  if (oldDeleted || key === 'users') STATE.users = ensureDefaultUsersMerged(STATE.users);
+  return canonJson(JSON.parse(listJson(key))) !== before;
+}
+
+function enqueueList(key, job) {
+  const run = (_listQueue[key] || Promise.resolve()).then(job).catch(e => { console.warn(`[CPC1] Lỗi đồng bộ "${key}":`, e); return false; });
+  _listQueue[key] = run;
+  return run;
+}
+
+// Lưu 1 danh sách: đọc bản mới nhất -> gộp -> ghi có kiểm tra; nếu người khác ghi xen vào thì làm lại.
+function syncList(key) {
+  return enqueueList(key, async () => {
+    if (key === 'invoices') collectInvoiceTexts();
+    await cacheListLocally(key);
+    let changed = false;
+    // Đường nhanh: nếu không có ai sửa xen vào thì ghi thẳng, không phải tải bản Cloud về trước
+    if (_listBase[key] != null && _listRawStamp[key]) {
+      if (key === 'invoice-texts') _textsDirty = false;
+      const str = listJson(key);
+      if (canonJson(JSON.parse(str)) === canonJson(JSON.parse(_listBase[key]))) { _listDirty.delete(key); return true; }
+      const w = await window.storage.cloudWrite(key, str, { ok: true, exists: true, stamp: _listRawStamp[key] });
+      if (w.ok) {
+        _listBase[key] = str;
+        _listStamp[key] = window.storage.normStamp(w.stamp);
+        _listRawStamp[key] = w.stamp;
+        _listDirty.delete(key);
+        await cacheListLocally(key);
+        if (key === 'invoices' && _textsDirty) syncList('invoice-texts');
+        return true;
       }
     }
-    if (updated) saveDocuments();
-  } catch (e) { STATE.documents = []; }
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const cur = await window.storage.cloudRead(key);
+      if (!cur.ok) break;
+      if (cur.value != null) changed = applyCloudList(key, cur.value, cur.stamp) || changed;
+      const str = listJson(key);
+      if (cur.value != null && canonJson(JSON.parse(str)) === canonJson(JSON.parse(cur.value))) {
+        if (key === 'invoice-texts') _textsDirty = false;
+        _listDirty.delete(key);
+        await cacheListLocally(key);
+        if (changed) renderIfIdle();
+        return true;
+      }
+      if (key === 'invoice-texts') _textsDirty = false;
+      const w = await window.storage.cloudWrite(key, str, cur, attempt === 7);
+      if (w.ok) {
+        _listBase[key] = str;
+        _listStamp[key] = window.storage.normStamp(w.stamp);
+        _listRawStamp[key] = w.stamp;
+        if (key === 'invoices' && _textsDirty) syncList('invoice-texts');
+        _listDirty.delete(key);
+        await cacheListLocally(key);
+        if (changed) renderIfIdle();
+        return true;
+      }
+      if (!w.conflict) break;
+      await new Promise(r => setTimeout(r, 40 + Math.random() * 160));
+    }
+    if (!_listDirty.has(key)) showToast('⚠️ Chưa gửi được thay đổi lên Cloud — đã giữ trên máy, hệ thống sẽ tự gửi lại');
+    _listDirty.add(key);
+    await cacheListLocally(key);
+    return false;
+  });
+}
+
+// ----- Nội dung chữ của PDF hoá đơn (dùng cho ô tìm kiếm) -----
+let _textsDirty = false;
+function attachInvoiceTexts() {
+  const map = new Map((STATE.invoiceTexts || []).map(t => [t.id, t.rawText]));
+  (STATE.invoices || []).forEach(r => { if (!r.rawText && map.get(r.id)) r.rawText = map.get(r.id); });
+}
+function collectInvoiceTexts() {
+  const list = STATE.invoiceTexts || (STATE.invoiceTexts = []);
+  const byId = new Map(list.map(t => [t.id, t]));
+  (STATE.invoices || []).forEach(r => {
+    if (!r.id || !r.rawText) return;
+    const t = byId.get(r.id);
+    if (!t) { list.push({ id: r.id, rawText: r.rawText }); _textsDirty = true; }
+    else if (t.rawText !== r.rawText) { t.rawText = r.rawText; _textsDirty = true; }
+  });
+  // Bỏ chữ của hoá đơn không còn ở Kho lẫn Thùng rác
+  const keep = new Set([...(STATE.invoices || []), ...(STATE.trash || [])].map(x => x.id));
+  const kept = list.filter(t => keep.has(t.id));
+  if (kept.length !== list.length) { STATE.invoiceTexts = kept; _textsDirty = true; }
+}
+
+// Máy khác vừa đổi 1 danh sách -> đọc lại và gộp
+const _pullTimers = {};
+function onListChanged(key, stamp) {
+  if (_listStamp[key] === stamp || _pullTimers[key]) return;
+  _pullTimers[key] = setTimeout(() => {
+    _pullTimers[key] = null;
+    enqueueList(key, async () => {
+      const cur = await window.storage.cloudRead(key);
+      if (!cur.ok || cur.value == null || _listStamp[key] === window.storage.normStamp(cur.stamp)) return;
+      const changed = applyCloudList(key, cur.value, cur.stamp);
+      await cacheListLocally(key);
+      if (!changed) return;
+      if (key === 'trash') applyCloudVouchers(window.storage.cloudVouchers()); // phiếu vừa xoá/khôi phục
+      renderIfIdle();
+    });
+  }, 120);
+}
+
+// Vẽ lại màn hình, nhưng không chen ngang khi người dùng đang gõ
+let _renderWaiting = false;
+function renderIfIdle() {
+  if (STATE._booting) return;
+  const gone = STATE.isLoggedIn && !STATE.users.some(u => u.id === STATE.currentUserId);
+  const tag = document.activeElement ? document.activeElement.tagName : '';
+  if (!gone && (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')) {
+    if (!_renderWaiting && ['overview', 'list', 'invoices', 'trash', 'detail'].includes(STATE.page)) {
+      _renderWaiting = true; // sẽ vẽ lại khi người dùng gõ xong
+      document.addEventListener('focusout', () => { _renderWaiting = false; setTimeout(renderIfIdle, 400); }, { once: true });
+    }
+    return;
+  }
+  render();
+}
+
+function retryUnsynced() {
+  _listDirty.forEach(key => syncList(key));
+  if (_pendingVouchers.size > 0 || _pendingDeletes.size > 0) saveDocuments();
+}
+
+async function loadList(key) {
+  const cfg = SYNC_LISTS[key];
+  const [cur, localStr, baseStr] = await Promise.all([
+    window.storage.cloudRead(key), window.storage.getLocal(key), window.storage.getLocal('base:' + key)
+  ]);
+  const local = parseList(localStr);
+  if (cur.ok && cur.value != null) {
+    // Có "bản gốc" => trên máy có thể còn thay đổi chưa kịp gửi, cần gộp. Không có => dùng thẳng bản Cloud.
+    const canMerge = local && parseList(baseStr);
+    STATE[cfg.field] = canMerge ? local : [];
+    _listBase[key] = canMerge ? baseStr : null;
+    applyCloudList(key, cur.value, cur.stamp);
+    if (canonJson(JSON.parse(listJson(key))) !== canonJson(parseList(cur.value))) _listDirty.add(key);
+  } else {
+    STATE[cfg.field] = local || [];
+    _listBase[key] = cur.ok ? null : (baseStr || localStr || null);
+    if (cur.ok && STATE[cfg.field].length) _listDirty.add(key);
+  }
+  return cur.ok;
+}
+
+async function loadAll() {
+  STATE._booting = true;
+  STATE.users = [];
+  // "Đã xoá" trước, rồi mới tới danh sách tài khoản
+  const keysOk = await loadList('deleted-user-keys');
+  const [usersOk] = await Promise.all(['users', 'trash', 'invoice-texts', 'invoices', 'payees', 'chiHoList', 'purged-invoices'].map(loadList));
+  attachInvoiceTexts();
+  collectInvoiceTexts(); // chuyển chữ PDF từ dữ liệu cũ sang danh sách riêng
+  if (_textsDirty || (STATE.invoices || []).some(r => r.rawText) && _listBase['invoices'] && /"rawText"/.test(_listBase['invoices'])) { _listDirty.add('invoices'); _listDirty.add('invoice-texts'); }
+  STATE.users = ensureDefaultUsersMerged(STATE.users);
+  if (keysOk && usersOk) await saveUsers();
+  await Promise.all([..._listDirty].map(syncList));
+  await Promise.all(Object.keys(SYNC_LISTS).map(cacheListLocally));
+
+  await loadLocalVouchers();
 
   try {
-    const r = await window.storage.get('payees');
-    STATE.payees = r ? JSON.parse(r.value) : [];
-  } catch (e) { STATE.payees = []; }
+    const [c, g] = await Promise.all([window.storage.get('claude_api_key', false, true), window.storage.get('gemini_api_key', false, true)]);
+    STATE.claudeApiKey = c ? c.value : '';
+    STATE.geminiApiKey = g ? g.value : '';
+  } catch (e) { STATE.claudeApiKey = ''; STATE.geminiApiKey = ''; }
 
+  // Dọn dữ liệu hoá đơn lỗi/trùng trong Kho
   try {
-    const r = await window.storage.get('chiHoList');
-    STATE.chiHoList = r ? JSON.parse(r.value) : [];
-  } catch (e) { STATE.chiHoList = []; }
-
-  try {
-    const r = await window.storage.get('trash');
-    STATE.trash = r ? JSON.parse(r.value) : [];
-  } catch (e) { STATE.trash = []; }
-  STATE._previousTrashIds = new Set((STATE.trash || []).map(t => t.id));
-
-  try {
-    const r = await window.storage.get('invoices');
-    STATE.invoices = r ? JSON.parse(r.value) : [];
     await autoPurgeCorruptedInvoices();
     cleanDuplicateInvoicesInRepo();
-    recoverMissingInvoicesFromDocuments();
-  } catch (e) { STATE.invoices = []; }
-
-  try {
-    const r = await window.storage.get('deleted-user-keys');
-    STATE.deletedUserKeys = r ? JSON.parse(r.value) : [];
-  } catch (e) { STATE.deletedUserKeys = []; }
-
-  try {
-    const r = await window.storage.get('users');
-    STATE.users = r ? JSON.parse(r.value) : [];
-  } catch (e) { STATE.users = []; }
-
-  try {
-    const r = await window.storage.get('claude_api_key');
-    STATE.claudeApiKey = r ? r.value : '';
-  } catch (e) { STATE.claudeApiKey = ''; }
-
-  try {
-    const r = await window.storage.get('gemini_api_key');
-    STATE.geminiApiKey = r ? r.value : '';
-  } catch (e) { STATE.geminiApiKey = ''; }
-
-  STATE.users = ensureDefaultUsersMerged(STATE.users);
-  await saveUsers();
+  } catch (e) { console.warn('Invoice cleanup error:', e); }
 
   if (STATE.payees.length === 0 && (await isFreshInstall())) {
     STATE.payees = seedPayees();
@@ -193,220 +401,194 @@ async function loadAll() {
     STATE.currentUserId = null;
   }
 
-  // Khởi chạy đồng bộ thời gian thực đa người dùng qua Firebase Firestore Collection (100% Dứt điểm)
-  if (window.storage && window.storage.listenVouchersRealtime && !STATE._vouchersRealtimeBound) {
-    STATE._vouchersRealtimeBound = true;
-    // Lớp bảo vệ thứ 2 chống vòng lặp ghi: không ghi lại CÙNG 1 phiếu lên Cloud quá 1 lần / 5 giây,
-    // dù logic "tự chữa lành" bên dưới có tính toán ra kết quả gì đi nữa.
-    if (!STATE._lastVoucherCloudWriteAt) STATE._lastVoucherCloudWriteAt = new Map();
-    const guardedSaveVoucherCloud = (docObj) => {
-      if (!docObj || !docObj.id) return;
-      const last = STATE._lastVoucherCloudWriteAt.get(docObj.id) || 0;
-      if (Date.now() - last < 5000) return;
-      STATE._lastVoucherCloudWriteAt.set(docObj.id, Date.now());
-      if (!STATE._lastVoucherWrittenHash) STATE._lastVoucherWrittenHash = new Map();
-      const h = voucherHash(docObj);
-      // Chỉ đánh dấu "đã đồng bộ" khi Cloud xác nhận ghi thành công thật sự
-      window.storage.saveVoucherCloud(docObj).then(ok => {
-        if (ok) STATE._lastVoucherWrittenHash.set(docObj.id, h);
-      });
-    };
-    window.storage.listenVouchersRealtime((cloudVouchers) => {
-      try {
-        if (!cloudVouchers) return;
-        let changed = false;
-
-        if (cloudVouchers.length === 0 && STATE.documents && STATE.documents.length > 0) {
-          // Tự động Migrate toàn bộ phiếu từ local lên Firestore collection doc-by-doc khi khởi chạy lần đầu
-          STATE.documents.forEach(d => guardedSaveVoucherCloud(d));
-          return;
-        }
-
-        if (cloudVouchers.length > 0) {
-          const cloudMap = new Map(cloudVouchers.map(d => [d.id, d]));
-          const newDocList = [];
-
-          // Danh sách ID phiếu đã nằm trong Thùng rác
-          const trashIds = new Set((STATE.trash || []).map(t => t.id));
-
-          // 1. Duyệt phiếu từ Cloud & Bảo vệ trạng thái (Chờ ký, Đã ký, Hoàn tất) & Lịch sử thao tác
-          const localMap = new Map((STATE.documents || []).map(d => [d.id, d]));
-          const STATUS_RANK = { draft: 1, pending_signature: 2, submitted: 2, signed: 3, completed: 3, cancelled: 4 };
-
-          const healIds = new Set(); // phiếu đang chờ ghi lại lên Cloud — chưa được coi là "đã đồng bộ"
-          cloudVouchers.forEach(incDoc => {
-            // Nếu phiếu nằm trong thùng rác -> Bỏ qua không đưa vào danh sách phiếu active và xóa sạch trên Cloud
-            if (trashIds.has(incDoc.id)) {
-              window.storage.deleteVoucherCloud(incDoc.id);
-              return;
-            }
-
-            const localDoc = localMap.get(incDoc.id);
-            if (localDoc) {
-              // Cơ sở so sánh "bản nào mới hơn": dựa vào NHẬT KÝ LỊCH SỬ (mọi lần đổi trạng thái đều
-              // ghi 1 dòng lịch sử có mốc thời gian), chứ không dựa vào "thứ hạng" trạng thái nữa.
-              // - Máy này có sự kiện mà Cloud CHƯA có, và sự kiện mới nhất nằm ở máy này
-              //   => máy này đi trước (đang chờ ghi lên Cloud) => giữ trạng thái của máy này, ghi lại lên Cloud.
-              // - Ngược lại (Cloud có sự kiện mới hơn, VD admin vừa "Gỡ bản đã ký" về Nháp)
-              //   => Cloud thắng, KHÔNG bị bản cũ trên máy này ghi đè ngược lại.
-              const keyOf = h => `${h.action}_${h.at}`;
-              const cloudHist = Array.isArray(incDoc.history) ? incDoc.history : [];
-              const localHist = Array.isArray(localDoc.history) ? localDoc.history : [];
-              const cloudKeys = new Set(cloudHist.map(keyOf));
-              const localOnly = localHist.filter(h => !cloudKeys.has(keyOf(h)));
-              const latestAt = arr => arr.reduce((m, h) => Math.max(m, new Date(h.at || 0).getTime() || 0), 0);
-              const localIsAhead = localOnly.length > 0 && latestAt(localHist) > latestAt(cloudHist);
-
-              if (localIsAhead) {
-                incDoc.status = localDoc.status;
-                incDoc.signedAttachmentId = localDoc.signedAttachmentId || null;
-                incDoc.signedAttachmentIds = localDoc.signedAttachmentIds || [];
-              }
-              if (localOnly.length > 0) {
-                // Gộp các sự kiện lịch sử mà Cloud chưa có
-                if (!incDoc.history) incDoc.history = [];
-                localOnly.forEach(h => incDoc.history.push(h));
-                incDoc.history.sort((a, b) => new Date(a.at || 0) - new Date(b.at || 0));
-                healIds.add(incDoc.id);
-                guardedSaveVoucherCloud(incDoc);
-              }
-            }
-            newDocList.push(incDoc);
-          });
-
-          // 2. Giữ lại các phiếu mới tạo ở máy local (< 2 phút) chưa kịp sync lên snapshot
-          localMap.forEach((localDoc, id) => {
-            if (!cloudMap.has(id) && localDoc.createdAt) {
-              const ageMs = Date.now() - new Date(localDoc.createdAt).getTime();
-              if (ageMs < 120000) {
-                newDocList.unshift(localDoc);
-                healIds.add(localDoc.id);
-                guardedSaveVoucherCloud(localDoc);
-              }
-            }
-          });
-
-          // Sắp xếp danh sách phiếu theo thời gian tạo mới nhất lên trên
-          newDocList.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
-
-          // QUAN TRỌNG: cập nhật lại baseline "đã đồng bộ với Cloud" cho từng phiếu ngay sau khi
-          // vừa nhận bản mới nhất từ Cloud. Nếu không làm bước này, lần đầu tiên saveDocuments()
-          // được gọi trong tab này (dù chỉ do sửa 1 phiếu khác) sẽ coi MỌI phiếu đang có trong
-          // STATE.documents là "chưa từng ghi" và đẩy ngược dữ liệu cũ (có thể đã lỗi thời) của
-          // chúng lên Cloud, vô tình ghi đè mất cập nhật mới của người khác (VD: 1 phiếu người khác
-          // vừa chuyển "Đã ký" nhưng tab này chưa kịp nhận do Realtime bị gián đoạn).
-          if (!STATE._lastVoucherWrittenHash) STATE._lastVoucherWrittenHash = new Map();
-          newDocList.forEach(d => {
-            // Phiếu đang chờ ghi lại lên Cloud thì KHÔNG đánh dấu đã đồng bộ (sẽ được đánh dấu khi ghi thành công)
-            if (d && d.id && !healIds.has(d.id)) STATE._lastVoucherWrittenHash.set(d.id, voucherHash(d));
-          });
-
-          const newStr = JSON.stringify(newDocList);
-          if (STATE._rawStrDocuments !== newStr) {
-            STATE._rawStrDocuments = newStr;
-            STATE.documents = newDocList;
-            STATE._previousDocIds = new Set(newDocList.map(d => d.id));
-            window.storage._setLocal('documents', newStr).catch(() => {});
-            changed = true;
-          }
-        }
-
-        const activeTag = document.activeElement ? document.activeElement.tagName : '';
-        const isEditing = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
-
-        if (changed && !isEditing) {
-          render();
-        }
-      } catch (err) {
-        console.warn('Vouchers realtime parse err:', err);
-      }
-    });
-  }
-
-  // Khởi chạy đồng bộ các bảng khác (users, deleted-user-keys, invoices, payees, trash) qua listenRealtime
-  if (window.storage && window.storage.listenRealtime && !STATE._realtimeBound) {
+  STATE._booting = false;
+  if (!STATE._realtimeBound) {
     STATE._realtimeBound = true;
-    window.storage.listenRealtime(['users', 'deleted-user-keys', 'invoices', 'payees', 'trash', 'chiHoList'], (key, val) => {
-      try {
-        if (!val) return;
-        let changed = false;
-
-        if (key === 'deleted-user-keys') {
-          if (STATE._rawStrDeletedUserKeys === val) return;
-          STATE._rawStrDeletedUserKeys = val;
-          STATE.deletedUserKeys = JSON.parse(val) || [];
-          STATE.users = ensureDefaultUsersMerged(STATE.users);
-          changed = true;
-        } else if (key === 'users') {
-          if (STATE._rawStrUsers === val) return;
-          STATE._rawStrUsers = val;
-          const parsed = JSON.parse(val) || [];
-          STATE.users = ensureDefaultUsersMerged(parsed);
-          changed = true;
-        } else if (key === 'invoices') {
-          if (STATE._rawStrInvoices === val) return;
-          STATE._rawStrInvoices = val;
-          const incoming = JSON.parse(val) || [];
-
-          // Gộp thay vì ghi đè: giữ lại các hoá đơn Local có mà bản Cloud mới về chưa kịp có
-          // (vừa thêm/sửa tại chỗ, chưa kịp round-trip lên Cloud), tránh làm "biến mất" tạm thời trên UI.
-          const incomingIds = new Set(incoming.map(r => r.id));
-          const localOnly = (STATE.invoices || []).filter(r => r.id && !incomingIds.has(r.id));
-          STATE.invoices = [...incoming, ...localOnly];
-          changed = true;
-        } else if (key === 'payees') {
-          if (Date.now() - _lastPayeesSaveTime < 5000) return;
-          if (STATE._rawStrPayees === val) return;
-          STATE._rawStrPayees = val;
-          STATE.payees = JSON.parse(val) || [];
-          changed = true;
-        } else if (key === 'trash') {
-          if (STATE._rawStrTrash === val) return;
-          STATE._rawStrTrash = val;
-          STATE.trash = JSON.parse(val) || [];
-          STATE._previousTrashIds = new Set(STATE.trash.map(t => t.id));
-          changed = true;
-        } else if (key === 'chiHoList') {
-          if (STATE._rawStrChiHoList === val) return;
-          STATE._rawStrChiHoList = val;
-          STATE.chiHoList = JSON.parse(val) || [];
-          changed = true;
-        }
-
-        const activeTag = document.activeElement ? document.activeElement.tagName : '';
-        const isEditing = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
-
-        if (changed && !isEditing) {
-          render();
-        }
-      } catch (err) {
-        console.warn('Realtime parse err:', err);
-      }
+    window.storage.listenVouchersRealtime(list => {
+      try { if (applyCloudVouchers(list)) renderIfIdle(); }
+      catch (err) { console.warn('Vouchers sync err:', err); }
     });
+    window.storage.watchKeys(Object.keys(SYNC_LISTS), onListChanged);
   }
 
-  if (STATE.documents.length === 0 && (await isFreshInstall())) {
-    STATE.documents = seedDocs();
-    await saveDocuments();
-  }
+  // Gửi các file đính kèm còn thiếu trên Cloud
+  setTimeout(() => { autoSyncLocalAttachmentsToCloud().catch(() => {}); }, 3000);
+}
 
-  // Trigger background sync for any local attachments to Cloud Firestore
-  setTimeout(() => {
-    autoSyncLocalAttachmentsToCloud().catch(() => {});
-  }, 3000);
+/* ----- PHIẾU (mỗi phiếu 1 dòng riêng trên Cloud) ----- */
+const _voucherBase = new Map();     // id -> JSON bản Cloud gần nhất máy này biết (bản gốc)
+const _pendingVouchers = new Map(); // id -> bản gốc (null = phiếu mới) của phiếu chưa gửi được; lưu lại qua F5
+const _pendingDeletes = new Set();  // phiếu đã xoá nhưng Cloud chưa xác nhận
+const _voucherAckAt = new Map();
+const _voucherQueue = new Map();
+let _voucherFailNotified = false;
+
+function rememberPending() {
+  window.storage._setLocal('pending-vouchers', JSON.stringify({ saves: [..._pendingVouchers], deletes: [..._pendingDeletes] })).catch(() => {});
+}
+function cacheVouchersLocally() {
+  return window.storage._setLocal('documents', JSON.stringify((STATE.documents || []).map(sanitizeVoucherForHash)));
+}
+
+async function loadLocalVouchers() {
+  STATE.documents = parseList(await window.storage.getLocal('documents')) || [];
+  _voucherBase.clear(); _pendingVouchers.clear(); _pendingDeletes.clear();
+  try {
+    const p = JSON.parse(await window.storage.getLocal('pending-vouchers') || '{}');
+    (p.saves || []).forEach(([id, base]) => { _pendingVouchers.set(id, base); if (base) _voucherBase.set(id, base); });
+    (p.deletes || []).forEach(id => _pendingDeletes.add(id));
+  } catch (e) {}
+  STATE.documents.forEach(d => { if (!_pendingVouchers.has(d.id)) _voucherBase.set(d.id, voucherHash(d)); });
+  STATE._previousDocIds = new Set(STATE.documents.map(d => d.id));
+  const known = window.storage.cloudVouchers();
+  if (known) applyCloudVouchers(known); // phục hồi sao lưu khi web đang mở
+}
+
+// Gộp danh sách phiếu trên Cloud vào máy. Trả về true nếu có thay đổi.
+function applyCloudVouchers(cloudList) {
+  if (!cloudList) return false;
+  if (cloudList.length === 0 && (STATE.documents || []).length > 3) return false; // bất thường, không xoá trắng
+  const before = canonJson((STATE.documents || []).map(sanitizeVoucherForHash));
+  const hidden = new Set([...(STATE.trash || []).map(t => t.id), ..._pendingDeletes]);
+  const localMap = new Map((STATE.documents || []).map(d => [d.id, d]));
+  const cloudIds = new Set();
+  const next = [];
+  let needSave = false;
+
+  cloudList.forEach(c => {
+    if (!c || !c.id) return;
+    cloudIds.add(c.id);
+    // Phiếu trong Thùng rác chỉ ẨN đi. Không xoá trên Cloud từ đây: máy này có thể chưa biết phiếu vừa được khôi phục.
+    if (hidden.has(c.id)) return;
+    const cloudHash = voucherHash(c);
+    const local = localMap.get(c.id);
+    if (!local) { _voucherBase.set(c.id, cloudHash); next.push(c); return; }
+    const base = _voucherBase.get(c.id);
+    mergeRecordInto(local, base ? JSON.parse(base) : null, c);
+    _voucherBase.set(c.id, cloudHash);
+    if (_pendingVouchers.has(c.id)) _pendingVouchers.set(c.id, cloudHash);
+    if (voucherHash(local) !== cloudHash) needSave = true;
+    next.push(local);
+  });
+
+  localMap.forEach((d, id) => {
+    if (cloudIds.has(id) || hidden.has(id)) return;
+    const justSaved = Date.now() - (_voucherAckAt.get(id) || 0) < 10000;
+    // Chưa từng gửi được lên Cloud -> giữ và gửi lại. Đã từng có trên Cloud mà nay không còn -> người khác đã xoá.
+    if (!_voucherBase.has(id) || _pendingVouchers.get(id) === null || justSaved) {
+      next.push(d);
+      if (!justSaved) needSave = true;
+    } else { _voucherBase.delete(id); _pendingVouchers.delete(id); }
+  });
+
+  next.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+  STATE.documents = next;
+  STATE._previousDocIds = new Set(next.map(d => d.id));
+  rememberPending();
+  cacheVouchersLocally().catch(() => {});
+
+  if (!STATE._invoicesRecovered) {
+    STATE._invoicesRecovered = true; // chỉ chạy khi đã có danh sách phiếu MỚI NHẤT, tránh tạo lại hoá đơn đã xoá
+    for (const d of STATE.documents) {
+      if (d.type === 'advance') { d.formCode = 'BM 03/KT –CPC1HN'; d.formVersionDate = '18/05/2023'; }
+      if (!d.docNo) d.docNo = generateRandomVoucherCode(d.type);
+      if (!d.group || d.group === 'Không') {
+        const g = getDocGroup(d);
+        if (g && g !== 'Không') d.group = g;
+      }
+      if (voucherHash(d) !== _voucherBase.get(d.id)) needSave = true;
+    }
+    recoverMissingInvoicesFromDocuments();
+  }
+  if (needSave || _pendingDeletes.size) saveDocuments();
+  return canonJson(STATE.documents.map(sanitizeVoucherForHash)) !== before;
+}
+
+function enqueueVoucher(id, job) {
+  const run = (_voucherQueue.get(id) || Promise.resolve()).then(job).catch(e => { console.warn('[CPC1] Lỗi đồng bộ phiếu:', e); return false; });
+  _voucherQueue.set(id, run);
+  return run;
+}
+
+async function pushVoucher(id) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const doc = STATE.documents.find(d => d.id === id);
+    if (!doc) { _pendingVouchers.delete(id); return true; }
+    const hash = voucherHash(doc);
+    if (hash === _voucherBase.get(id)) { _pendingVouchers.delete(id); rememberPending(); return true; }
+    const res = await window.storage.saveVoucherCloud(JSON.parse(hash), attempt === 4);
+    if (res.ok) {
+      _voucherBase.set(id, hash);
+      _voucherAckAt.set(id, Date.now());
+      _pendingVouchers.delete(id);
+      rememberPending();
+      _voucherFailNotified = false;
+      continue; // nếu phiếu lại vừa được sửa trong lúc gửi thì vòng sau gửi tiếp
+    }
+    if (res.gone) {
+      STATE.documents = STATE.documents.filter(d => d.id !== id);
+      STATE._previousDocIds.delete(id);
+      _voucherBase.delete(id); _pendingVouchers.delete(id); rememberPending();
+      showToast(`Phiếu ${doc.docNo || ''} đã bị xoá ở máy khác nên không lưu được thay đổi`);
+      renderIfIdle();
+      return true;
+    }
+    if (!res.conflict) break;
+    // Người khác vừa sửa cùng phiếu -> gộp rồi gửi lại
+    const base = _voucherBase.get(id);
+    mergeRecordInto(doc, base ? JSON.parse(base) : null, res.conflict);
+    _voucherBase.set(id, voucherHash(res.conflict));
+    renderIfIdle();
+  }
+  if (!_pendingVouchers.has(id)) return true;
+  if (!_voucherFailNotified) {
+    _voucherFailNotified = true;
+    showToast('⚠️ Một số phiếu chưa gửi được lên Cloud — đã giữ trên máy, hệ thống sẽ tự gửi lại');
+  }
+  return false;
+}
+
+// Lưu các phiếu có thay đổi. Màn hình không phải chờ Cloud, trừ khi waitCloud=true.
+async function saveDocuments(waitCloud = false) {
+  try {
+    const ids = new Set((STATE.documents || []).map(d => d.id));
+    (STATE._previousDocIds || new Set()).forEach(id => { if (!ids.has(id)) _pendingDeletes.add(id); });
+    STATE._previousDocIds = ids;
+
+    const jobs = [];
+    [..._pendingDeletes].forEach(id => {
+      if (ids.has(id)) { _pendingDeletes.delete(id); return; } // vừa được khôi phục
+      _pendingVouchers.delete(id);
+      jobs.push(enqueueVoucher(id, async () => {
+        if (STATE.documents.some(d => d.id === id)) return true;
+        const ok = await window.storage.deleteVoucherCloud(id);
+        if (ok) { _pendingDeletes.delete(id); _voucherBase.delete(id); rememberPending(); }
+        return ok;
+      }));
+    });
+    (STATE.documents || []).forEach(d => {
+      if (voucherHash(d) === _voucherBase.get(d.id)) return;
+      if (!_pendingVouchers.has(d.id)) _pendingVouchers.set(d.id, _voucherBase.get(d.id) || null);
+      jobs.push(enqueueVoucher(d.id, () => pushVoucher(d.id)));
+    });
+
+    rememberPending();
+    await cacheVouchersLocally();
+    if (waitCloud) return (await Promise.all(jobs)).every(Boolean);
+    return true;
+  } catch (e) {
+    console.warn('saveDocuments error:', e);
+    showToast('Lỗi lưu danh sách phiếu');
+    return false;
+  }
 }
 
 async function isFreshInstall() {
-  try {
-    const r = await window.storage.get('seeded');
-    if (!r) {
-      await window.storage.set('seeded', '1');
-      return true;
-    }
-    return false;
-  } catch (e) {
-    return true;
-  }
+  // Không đọc được Cloud thì KHÔNG được coi là hệ thống mới (tránh đẩy dữ liệu mẫu lên dữ liệu thật)
+  const r = await window.storage.cloudRead('seeded');
+  if (!r.ok || r.value) return false;
+  await window.storage.set('seeded', '1');
+  return true;
 }
 
 // Dùng chung giữa saveDocuments() (lúc ghi lên Cloud) và listenVouchersRealtime()
@@ -424,109 +606,11 @@ function sanitizeVoucherForHash(d) {
   return copy;
 }
 function voucherHash(d) {
-  return JSON.stringify(sanitizeVoucherForHash(d));
+  return canonJson(sanitizeVoucherForHash(d));
 }
 
-async function saveDocuments() {
-  try {
-    const currentDocIds = new Set((STATE.documents || []).map(d => d.id));
-    if (STATE._previousDocIds) {
-      STATE._previousDocIds.forEach(oldId => {
-        if (!currentDocIds.has(oldId)) {
-          window.storage.deleteVoucherCloud(oldId);
-        }
-      });
-    }
-    STATE._previousDocIds = currentDocIds;
-
-    // Chỉ ghi lên Cloud những phiếu THẬT SỰ thay đổi so với lần đồng bộ gần nhất với Cloud,
-    // thay vì ghi lại toàn bộ danh sách mỗi lần gọi hàm này (nhiều nơi trong code gọi saveDocuments()
-    // cho dù chỉ 1 phiếu đổi). QUAN TRỌNG: baseline "đã đồng bộ" được khởi tạo ngay khi tải dữ liệu
-    // mới nhất từ Cloud (xem listenVouchersRealtime) — để tránh việc 1 tab đang mở sẵn, có dữ liệu cũ
-    // của 1 phiếu nào đó (do người khác vừa cập nhật mà tab này chưa kịp nhận), lại tưởng nhầm phiếu đó
-    // "thay đổi" và ghi đè bản cũ đè lên bản mới của người khác trên Cloud.
-    if (!STATE._lastVoucherWrittenHash) STATE._lastVoucherWrittenHash = new Map();
-    if (!STATE._voucherWriteRetryCount) STATE._voucherWriteRetryCount = new Map();
-
-    const pendingCloudWrites = [];
-    const sanitizedDocs = (STATE.documents || []).map(d => {
-      const copy = sanitizeVoucherForHash(d);
-      const hash = JSON.stringify(copy);
-      if (STATE._lastVoucherWrittenHash.get(copy.id) !== hash) {
-        // Lưu từng phiếu đơn lẻ lên bảng Cloud riêng để đảm bảo không bị ghi đè chéo giữa các tài khoản.
-        // CHỈ đánh dấu "đã đồng bộ" SAU KHI Cloud xác nhận ghi thành công — nếu ghi thất bại (mất
-        // mạng, lỗi tạm thời...), KHÔNG cập nhật hash, để lần gọi saveDocuments() kế tiếp sẽ tự
-        // động gửi lại phiếu này, tránh tình trạng 1 phiếu "biến mất" trạng thái mới vĩnh viễn trên
-        // các tài khoản khác chỉ vì 1 lần ghi cloud bị lỗi thoáng qua.
-        const p = window.storage.saveVoucherCloud(copy).then(ok => {
-          if (ok) {
-            STATE._lastVoucherWrittenHash.set(copy.id, hash);
-            STATE._voucherWriteRetryCount.delete(copy.id);
-          } else {
-            const n = (STATE._voucherWriteRetryCount.get(copy.id) || 0) + 1;
-            STATE._voucherWriteRetryCount.set(copy.id, n);
-            console.warn(`[CPC1] Ghi phiếu ${copy.id} lên Cloud thất bại (lần ${n}), sẽ tự thử lại.`);
-            if (n === 3) {
-              showToast('⚠️ Một số thay đổi chưa đồng bộ được lên Cloud — kiểm tra kết nối mạng');
-            }
-          }
-        });
-        pendingCloudWrites.push(p);
-      }
-      return copy;
-    });
-
-    const str = JSON.stringify(sanitizedDocs);
-    STATE._rawStrDocuments = str;
-    await window.storage._setLocal('documents', str);
-    // Không chặn UI chờ Cloud (giữ cảm giác thao tác mượt), nhưng vẫn theo dõi kết quả ở trên
-    // để tự động thử lại nếu thất bại.
-    if (pendingCloudWrites.length) Promise.allSettled(pendingCloudWrites);
-  } catch (e) { showToast('Lỗi lưu danh sách phiếu'); }
-}
-let _lastPayeesSaveTime = 0;
-async function savePayees() {
-  try {
-    _lastPayeesSaveTime = Date.now();
-
-    // Luôn lấy bản mới nhất từ Cloud trước khi ghi, rồi gộp thêm các mục Cloud có mà
-    // Local chưa có (do người khác vừa thêm cùng lúc) — tránh ghi đè mất dữ liệu người khác.
-    let cloudPayees = [];
-    try {
-      const cloudRes = await window.storage.get('payees', false, true);
-      if (cloudRes && cloudRes.value) cloudPayees = JSON.parse(cloudRes.value) || [];
-    } catch (e) { /* chưa có dữ liệu trên Cloud, bỏ qua */ }
-
-    const localIds = new Set((STATE.payees || []).map(p => p.id));
-    const merged = [...(STATE.payees || [])];
-    cloudPayees.forEach(p => {
-      if (p && p.id && !localIds.has(p.id)) merged.push(p);
-    });
-    STATE.payees = merged;
-
-    const str = JSON.stringify(STATE.payees);
-    STATE._rawStrPayees = str;
-    if (window.storage && window.storage._setLocal) {
-      window.storage._setLocal('payees', str).catch(() => {});
-    }
-    await window.storage.set('payees', str);
-  } catch (e) {
-    console.warn('Error saving payees:', e);
-  }
-}
-
-async function saveChiHoList() {
-  try {
-    const str = JSON.stringify(STATE.chiHoList || []);
-    STATE._rawStrChiHoList = str;
-    if (window.storage && window.storage._setLocal) {
-      window.storage._setLocal('chiHoList', str).catch(() => {});
-    }
-    await window.storage.set('chiHoList', str);
-  } catch (e) {
-    console.warn('Error saving chiHoList:', e);
-  }
-}
+async function savePayees() { return syncList('payees'); }
+async function saveChiHoList() { return syncList('chiHoList'); }
 
 function addChiHoOption(name) {
   const clean = (name || '').trim();
@@ -539,7 +623,7 @@ function addChiHoOption(name) {
   STATE.chiHoList.push(clean);
   saveChiHoList();
   showToast('✓ Đã thêm vào danh sách Chi hộ');
-  render();
+  if (STATE.page === 'invoices' && document.getElementById('invoice-table-wrapper')) updateInvoiceTableView(true); else render();
 }
 
 function removeChiHoOption(name) {
@@ -578,162 +662,22 @@ function findBestPayeeMatch(rawName) {
   return rawName.trim();
 }
 
-async function autoSyncPayeeToDirectory(payeeName) {
-  // Ngắt kết nối tự động thêm người thụ hưởng từ Kho Hóa Đơn vào Danh bạ người nhận
-  return;
-}
-window.autoSyncPayeeToDirectory = autoSyncPayeeToDirectory;
+// Kho Hoá đơn KHÔNG ghi vào Danh bạ người nhận. Danh bạ chỉ thay đổi khi người dùng tự Thêm/Sửa/Xoá
+// ở trang "Danh bạ người nhận".
+
 let _saveInvoicesTimer = null;
 async function saveInvoices(immediate = false) {
-  const saveTask = async () => {
-    try {
-      // 1. Luôn lấy bản MỚI NHẤT từ Cloud (bỏ qua cache) trước khi ghi,
-      //    để không "đè mất" hoá đơn mà người khác vừa thêm cùng lúc.
-      let cloudInvoices = [];
-      try {
-        const cloudRes = await window.storage.get('invoices', false, true); // ép đọc thẳng từ Cloud
-        if (cloudRes && cloudRes.value) {
-          cloudInvoices = JSON.parse(cloudRes.value) || [];
-        }
-      } catch (e) { /* chưa có dữ liệu trên Cloud, bỏ qua */ }
-
-      const localIds = new Set((STATE.invoices || []).map(r => r.id));
-      const trashIds = new Set(
-        (STATE.trash || [])
-          .flatMap(t => [t.id, t.originalId, t.originalInvoiceId])
-          .filter(Boolean)
-      );
-
-      // 2. Gộp: giữ nguyên toàn bộ dữ liệu Local đang có (đang thao tác),
-      //    đồng thời bổ sung lại các hoá đơn có trên Cloud nhưng KHÔNG có ở Local
-      //    (tức là hoá đơn do người khác vừa thêm/sửa trong lúc mình đang thao tác)
-      //    -> Bỏ qua nếu id đó đang nằm trong Thùng rác (do chính mình vừa xoá).
-      const merged = [...STATE.invoices];
-      cloudInvoices.forEach(cloudRec => {
-        if (!cloudRec || !cloudRec.id) return;
-        if (trashIds.has(cloudRec.id)) return;
-        if (!localIds.has(cloudRec.id)) {
-          merged.push(cloudRec);
-        }
-      });
-
-      STATE.invoices = merged;
-
-      const str = JSON.stringify(STATE.invoices);
-      STATE._rawStrInvoices = str;
-      await window.storage.set('invoices', str);
-    } catch (e) { showToast('Lỗi lưu kho hoá đơn'); }
-  };
-
-  if (immediate) {
-    if (_saveInvoicesTimer) clearTimeout(_saveInvoicesTimer);
-    return await saveTask();
-  }
-
-  if (_saveInvoicesTimer) clearTimeout(_saveInvoicesTimer);
-  _saveInvoicesTimer = setTimeout(saveTask, 350);
+  if (_saveInvoicesTimer) { clearTimeout(_saveInvoicesTimer); _saveInvoicesTimer = null; }
+  if (immediate) return syncList('invoices');
+  cacheListLocally('invoices'); // giữ lại ngay trên máy, phòng khi đóng tab trước lúc gửi
+  _saveInvoicesTimer = setTimeout(() => { _saveInvoicesTimer = null; syncList('invoices'); }, 350);
 }
-async function saveTrash() {
-  try {
-    // Luôn lấy bản mới nhất từ Cloud trước khi ghi, rồi gộp thêm các mục Cloud có mà
-    // Local chưa có (do người khác vừa xoá cùng lúc) — tránh ghi đè mất mục người khác vừa xoá.
-    // Bỏ qua: (1) mục đang hiện diện dưới dạng phiếu/hoá đơn ĐANG HOẠT ĐỘNG ở Local (vừa được
-    // phục hồi khỏi Thùng rác), (2) mục vừa bị XOÁ VĨNH VIỄN (purge) trong chính tab này —
-    // nếu không loại trừ 2 trường hợp này, mục vừa xoá/khôi phục sẽ bị "hồi sinh" trở lại ngay
-    // lập tức do Cloud lúc đọc vẫn còn giữ bản cũ (chưa kịp cập nhật).
-    let cloudTrash = [];
-    try {
-      const cloudRes = await window.storage.get('trash', false, true);
-      if (cloudRes && cloudRes.value) cloudTrash = JSON.parse(cloudRes.value) || [];
-    } catch (e) { /* chưa có dữ liệu trên Cloud, bỏ qua */ }
-
-    const localIds = new Set((STATE.trash || []).map(t => t.id));
-    const activeIds = new Set([
-      ...(STATE.documents || []).map(d => d.id),
-      ...(STATE.invoices || []).map(r => r.id)
-    ]);
-    const removedThisTab = new Set(
-      STATE._previousTrashIds
-        ? [...STATE._previousTrashIds].filter(id => !localIds.has(id))
-        : []
-    );
-
-    const merged = [...(STATE.trash || [])];
-    const mergedIds = new Set(localIds);
-    cloudTrash.forEach(t => {
-      if (!t || !t.id) return;
-      if (mergedIds.has(t.id)) return; // đã có rồi (kể cả trùng lặp sẵn có trên Cloud) -> bỏ qua, không thêm trùng nữa
-      if (activeIds.has(t.id) || removedThisTab.has(t.id)) return;
-      merged.push(t);
-      mergedIds.add(t.id);
-    });
-    STATE.trash = merged;
-    STATE._previousTrashIds = new Set(merged.map(t => t.id));
-
-    const sanitizedTrash = (STATE.trash || []).map(item => {
-      const copy = Object.assign({}, item);
-      if (Array.isArray(copy.attachments)) {
-        copy.attachments = copy.attachments.map(a => {
-          if (!a) return a;
-          const { dataUrl, fileDataUrl, content, ...rest } = a;
-          return rest;
-        });
-      }
-      return copy;
-    });
-    const str = JSON.stringify(sanitizedTrash);
-    STATE._rawStrTrash = str;
-    await window.storage.set('trash', str);
-  } catch (e) { showToast('Lỗi lưu thùng rác'); }
-}
+async function saveTrash() { return syncList('trash'); }
 async function saveUsers() {
-  try {
-    // Luôn lấy bản mới nhất từ Cloud trước khi ghi, rồi gộp thêm các tài khoản Cloud có mà
-    // Local chưa có (do người khác vừa tạo/sửa cùng lúc) — tránh ghi đè mất tài khoản người khác.
-    // Tài khoản nào đã bị xoá có chủ đích (nằm trong deletedUserKeys) thì không gộp lại.
-    let cloudUsers = [];
-    try {
-      const cloudRes = await window.storage.get('users', false, true);
-      if (cloudRes && cloudRes.value) cloudUsers = JSON.parse(cloudRes.value) || [];
-    } catch (e) { /* chưa có dữ liệu trên Cloud, bỏ qua */ }
-
-    const deletedKeys = new Set(STATE.deletedUserKeys || []);
-    const localIds = new Set((STATE.users || []).map(u => u.id));
-    const merged = [...(STATE.users || [])];
-    cloudUsers.forEach(u => {
-      if (!u || !u.id) return;
-      if (deletedKeys.has(u.id) || deletedKeys.has(u.username) || deletedKeys.has(u.employeeCode)) return;
-      if (!localIds.has(u.id)) merged.push(u);
-    });
-    STATE.users = merged;
-
-    const str = JSON.stringify(STATE.users);
-    STATE._rawStrUsers = str;
-    if (window.storage && window.storage._setLocal) {
-      window.storage._setLocal('users', str).catch(() => {});
-    }
-    await window.storage.set('users', str);
-
-    if (STATE.deletedUserKeys && STATE.deletedUserKeys.length > 0) {
-      // Gộp thêm (không ghi đè) các khoá đã bị người khác xoá cùng lúc nhưng Local chưa kịp biết.
-      let cloudDeletedKeys = [];
-      try {
-        const cloudRes = await window.storage.get('deleted-user-keys', false, true);
-        if (cloudRes && cloudRes.value) cloudDeletedKeys = JSON.parse(cloudRes.value) || [];
-      } catch (e) { /* chưa có dữ liệu trên Cloud, bỏ qua */ }
-      const mergedKeys = Array.from(new Set([...(STATE.deletedUserKeys || []), ...cloudDeletedKeys]));
-      STATE.deletedUserKeys = mergedKeys;
-
-      const delStr = JSON.stringify(mergedKeys);
-      STATE._rawStrDeletedUserKeys = delStr;
-      if (window.storage && window.storage._setLocal) {
-        window.storage._setLocal('deleted-user-keys', delStr).catch(() => {});
-      }
-      await window.storage.set('deleted-user-keys', delStr);
-    }
-  } catch (e) {
-    console.warn('Error saving users:', e);
-  }
+  // Danh sách "đã xoá" phải đi trước, để tài khoản đã xoá không bị tạo lại từ danh sách mặc định
+  await syncList('deleted-user-keys');
+  STATE.users = ensureDefaultUsersMerged(STATE.users);
+  return syncList('users');
 }
 async function saveCurrentUser() {
   try { await window.storage.set('current-user-id', STATE.currentUserId); }
@@ -754,6 +698,17 @@ function seedUsers() {
     { id: 'u_010005', username: '010005', password: '123', pin: '1234', name: 'Trần Thị Lan', employeeCode: '010005', email: 'lan.tranthi@cpc1hn.com.vn', department: 'Phòng Kế toán', group: 'Không', role: 'chief_accountant', bank: null },
     { id: 'u_010001', username: '010001', password: '123', pin: '1234', name: 'Phạm Minh Đức', employeeCode: '010001', email: 'duc.phamminh@cpc1hn.com.vn', department: 'Ban Giám đốc', group: 'Không', role: 'director', bank: null }
   ];
+}
+
+function userDeletedKeys(u) {
+  const code = String(u.employeeCode || '').trim().replace(/^0+/, '');
+  return [u.id, code, String(u.username || '').trim().toLowerCase(), String(u.email || '').trim().toLowerCase()].filter(Boolean);
+}
+// Thêm lại / đổi sang mã nhân viên từng bị xoá: gỡ mã đó khỏi danh sách "đã xoá",
+// nếu không tài khoản vừa thêm sẽ tự biến mất.
+function allowUserAgain(u) {
+  const keys = new Set([...userDeletedKeys(u), String(u.employeeCode || '').trim()]);
+  STATE.deletedUserKeys = (STATE.deletedUserKeys || []).filter(k => !keys.has(k));
 }
 
 function ensureDefaultUsersMerged(userList) {
@@ -1349,13 +1304,14 @@ async function autoSyncLocalAttachmentsToCloud() {
       }
     });
 
-    for (const attId of attIds) {
-      try {
-        const local = await window.storage.get('attachment:' + attId);
-        if (local && local.value) {
-          await window.storage.set('attachment:' + attId, local.value, true);
-        }
-      } catch (e) {}
+    // Chỉ gửi những file Cloud CHƯA có (trước đây tải xuống và gửi lại toàn bộ file mỗi lần mở web)
+    const keys = Array.from(attIds).map(id => 'attachment:' + id);
+    const existing = await window.storage.cloudExisting(keys);
+    if (!existing) return;
+    for (const key of keys) {
+      if (existing.has(key)) continue;
+      const value = await window.storage.getLocal(key);
+      if (value) await window.storage.set(key, value, true);
     }
   } catch (err) {
     console.warn('Auto sync attachments warning:', err);
@@ -1812,9 +1768,12 @@ function recoverMissingInvoicesFromDocuments() {
       // Skip if invoice was explicitly moved to Trash by user (exact attachment or ID match)
       const isInTrash = (STATE.trash || []).some(t => 
         (attId && t.attachmentId && attId === t.attachmentId) ||
-        (t.id && attId && t.id === attId)
+        (t.id && attId && t.id === attId) ||
+        (t.itemType === 'invoice' && matchInvoiceRecordWithDocItem(t, invNoStr, attId))
       );
       if (isInTrash) continue;
+      // Hoá đơn đã bị xoá VĨNH VIỄN thì không tự tạo lại
+      if ((STATE.purgedInvoices || []).some(t => matchInvoiceRecordWithDocItem(t, invNoStr, attId))) continue;
 
       const exists = STATE.invoices.some(r => 
         (attId && r.attachmentId && attId === r.attachmentId) ||
@@ -1838,7 +1797,8 @@ function recoverMissingInvoicesFromDocuments() {
         const fileName = att ? att.fileName : (invoiceNumber ? `HoaDon_${invoiceNumber}.pdf` : 'hoa-don.pdf');
 
         const rec = mkInvoiceRecord({
-          id: uid('inv'),
+          // Mã cố định theo file/số hoá đơn: nhiều máy cùng khôi phục cũng chỉ ra 1 dòng
+          id: 'inv_r_' + (attId || (doc.id + '_' + invNoStr)).replace(/[^A-Za-z0-9_]/g, '-'),
           date: it.date || doc.documentDate || '',
           seriesNo: seriesNo,
           invoiceNumber: invoiceNumber,
@@ -2425,8 +2385,8 @@ function sendOverdueAdvanceEmailNotification(isAutomated = false) {
     </div>`;
 
   playWarningChime();
-  showAlertModal(isAutomated ? '🔄 ĐÃ PHÁT SÓNG EMAIL NHẮC NỢ THỨ 2 ĐẦU TUẦN' : '📧 ĐÃ GỬI EMAIL THÔNG BÁO NHẮC NỢ TẠM ỨNG', emailModalHtml);
-  showToast(`✓ Đã phát sóng email nhắc nợ định kỳ cho ${overdues.length} khoản tạm ứng!`);
+  showAlertModal(isAutomated ? '📧 EMAIL NHẮC NỢ ĐẦU TUẦN (CHƯA GỬI)' : '📧 ĐÃ SOẠN EMAIL NHẮC NỢ TẠM ỨNG (CHƯA GỬI)', emailModalHtml);
+  showToast(`✓ Đã soạn email nhắc ${overdues.length} khoản tạm ứng — bấm nút để mở và gửi`);
 }
 
 function checkAndDispatchWeeklyOverdueAdvanceEmails() {
@@ -2581,7 +2541,7 @@ function sendOverdueInvoiceEmailNotification(isAutomated = false) {
     </div>`;
 
   playWarningChime();
-  showAlertModal(isAutomated ? '🔄 ĐÃ PHÁT SÓNG EMAIL NHẮC HOÁ ĐƠN QUÁ HẠN' : '📧 ĐÃ TẠO EMAIL NHẮC HOÁ ĐƠN QUÁ HẠN', emailModalHtml);
+  showAlertModal(isAutomated ? '📧 EMAIL NHẮC HOÁ ĐƠN QUÁ HẠN (CHƯA GỬI)' : '📧 ĐÃ SOẠN EMAIL NHẮC HOÁ ĐƠN QUÁ HẠN (CHƯA GỬI)', emailModalHtml);
   showToast(`✓ Đã tạo email nhắc cho ${overdues.length} hoá đơn quá hạn!`);
 }
 
@@ -3271,6 +3231,34 @@ function matchInvoiceRecordWithDocItem(rec, itemInvoiceNo, itemAttachmentId) {
   return false;
 }
 
+// Chỉ mục "dòng nào của phiếu nào nhắc tới số hoá đơn / file nào" — dựng lại khi danh sách phiếu thay đổi.
+// Trước đây mỗi hoá đơn phải dò qua mọi dòng của mọi phiếu (1.500 HĐ x 1.200 dòng = gần 2 triệu lần so khớp mỗi lần vẽ).
+let _docItemIndex = null;
+function invalidateInvoiceStatusCache() { _docItemIndex = null; }
+function getDocItemIndex() {
+  if (_docItemIndex && _docItemIndex.docs === STATE.documents) return _docItemIndex;
+  const byAtt = new Map(), byNum = new Map();
+  const add = (map, k, i) => { if (!map.has(k)) map.set(k, new Set()); map.get(k).add(i); };
+  (STATE.documents || []).forEach((d, i) => {
+    [...(d.items || []), ...(d.spentItems || [])].forEach(it => {
+      if (!it) return;
+      if (it.attachmentId) add(byAtt, it.attachmentId, i);
+      const s = String(it.invoiceNo || '').trim().toLowerCase().replace(/(^|[^0-9])0+([1-9][0-9]*)/g, '$1$2');
+      (s.match(/[0-9]+/g) || []).forEach(n => add(byNum, n, i));
+    });
+  });
+  _docItemIndex = { docs: STATE.documents, byAtt, byNum };
+  return _docItemIndex;
+}
+// Các phiếu CÓ THỂ chứa hoá đơn này (theo đúng thứ tự trong danh sách); null = không lọc trước được
+function candidateDocsForInvoice(rec) {
+  const num = String(rec.invoiceNumber || '').trim().toLowerCase().replace(/^0+/, '');
+  if (!/^[0-9]+$/.test(num)) return null;
+  const idx = getDocItemIndex();
+  const set = new Set([...(idx.byNum.get(num) || []), ...(rec.attachmentId ? (idx.byAtt.get(rec.attachmentId) || []) : [])]);
+  return [...set].sort((x, y) => x - y).map(i => STATE.documents[i]);
+}
+
 function getInvoiceRecordStatus(rec) {
   const invNum = (rec.invoiceNumber || '').trim();
   if (!invNum && !rec.seriesNo && !rec.attachmentId) {
@@ -3278,7 +3266,7 @@ function getInvoiceRecordStatus(rec) {
   }
 
   let matchingDoc = null;
-  for (const d of STATE.documents) {
+  for (const d of (candidateDocsForInvoice(rec) || STATE.documents)) {
     const arr = [...(d.items || []), ...(d.spentItems || [])];
     const match = arr.find(it => matchInvoiceRecordWithDocItem(rec, it.invoiceNo, it.attachmentId));
     if (match) {
@@ -3545,6 +3533,11 @@ async function syncInvoiceRecordToDraftVouchers(rec, oldInvoiceNo = null) {
         }
       });
     }
+
+    // Chỉ cập nhật file đính kèm / người thụ hưởng cho phiếu THỰC SỰ chứa hoá đơn này
+    // (trước đây file của hoá đơn bị gắn vào tất cả phiếu nháp).
+    const linked = [...(d.items || []), ...(d.spentItems || [])].some(isMatch);
+    if (!linked) return modified;
 
     // Ensure attachments array in doc contains the updated attachment file
     if (rec.attachmentId) {
@@ -4627,6 +4620,9 @@ async function restoreTrashItem(id) {
     delete item.deletedBy;
     delete item.itemType;
 
+    // Gỡ khỏi Thùng rác và đưa lại danh sách chính CÙNG LÚC, rồi mới lưu — nếu không, bản đồng bộ đến
+    // giữa chừng sẽ thấy phiếu còn trong Thùng rác và ẩn/xoá mất.
+    STATE.trash = STATE.trash.filter(i => i.id !== id);
     if (itemType === 'document') {
       if (!STATE.documents) STATE.documents = [];
       STATE.documents.unshift(item);
@@ -4634,10 +4630,8 @@ async function restoreTrashItem(id) {
     } else {
       if (!STATE.invoices) STATE.invoices = [];
       STATE.invoices.unshift(item);
-      await saveInvoices();
+      await saveInvoices(true);
     }
-
-    STATE.trash = STATE.trash.filter(i => i.id !== id);
     await saveTrash();
     render();
     showToast('✓ Đã khôi phục mục thành công!');
@@ -4658,29 +4652,46 @@ async function purgeTrashItem(id) {
   }
 
   showConfirmModal('Xoá vĩnh viễn?', `Bạn có chắc muốn xoá VĨNH VIỄN mục này? Dữ liệu và file đính kèm sẽ không thể phục hồi lại.`, async () => {
-    if (item.attachmentId) {
-      try { await window.storage.delete('attachment:' + item.attachmentId, true); } catch (e) {}
-    }
-    if (item.signedAttachmentId) {
-      try { await window.storage.delete('attachment:' + item.signedAttachmentId, true); } catch (e) {}
-    }
-    if (item.attachments && item.attachments.length > 0) {
-      for (const a of item.attachments) {
-        try { await window.storage.delete('attachment:' + a.id, true); } catch (e) {}
-      }
-    }
-
-    if (item.itemType === 'document' || !item.itemType) {
-      await window.storage.deleteVoucherCloud(id);
-    }
-    STATE.trash = STATE.trash.filter(i => i.id !== id);
-    await saveTrash();
-    if (item.itemType === 'invoice') {
-      await saveInvoices(true);
-    }
+    const failed = await purgeTrashItems([item]);
     render();
-    showToast('Đã xoá vĩnh viễn mục khỏi Thùng rác!');
+    if (failed) showAlertModal('Chưa xoá được', 'Không kết nối được tới Cloud nên mục này vẫn được giữ trong Thùng rác. Vui lòng thử lại khi có mạng.');
+    else showToast('Đã xoá vĩnh viễn mục khỏi Thùng rác!');
   });
+}
+
+// Xoá vĩnh viễn các mục trong Thùng rác. Phiếu nào chưa xoá được trên Cloud thì giữ lại trong Thùng rác
+// (nếu bỏ ra, phiếu sẽ hiện lại trong danh sách). Trả về số mục chưa xoá được.
+async function purgeTrashItems(items) {
+  const done = new Set();
+  const purgedInvoices = [];
+  for (const item of items) {
+    const isInvoice = item.itemType === 'invoice';
+    if (!isInvoice && !(await window.storage.deleteVoucherCloud(item.id))) continue;
+    done.add(item.id);
+    if (isInvoice) purgedInvoices.push({ id: item.id, invoiceNumber: item.invoiceNumber || '', seriesNo: item.seriesNo || '', attachmentId: item.attachmentId || null });
+  }
+  STATE.trash = (STATE.trash || []).filter(i => !done.has(i.id));
+  STATE.purgedInvoices = [...(STATE.purgedInvoices || []), ...purgedInvoices];
+
+  // Chỉ xoá file đính kèm không còn phiếu/hoá đơn nào khác dùng tới
+  const inUse = new Set();
+  const collect = x => {
+    if (!x) return;
+    [x.attachmentId, x.signedAttachmentId, ...(x.signedAttachmentIds || [])].forEach(id => id && inUse.add(id));
+    (x.attachments || []).forEach(t => t && t.id && inUse.add(t.id));
+    [...(x.items || []), ...(x.spentItems || [])].forEach(t => t && t.attachmentId && inUse.add(t.attachmentId));
+  };
+  [...(STATE.documents || []), ...(STATE.invoices || []), ...STATE.trash].forEach(collect);
+  for (const item of items.filter(i => done.has(i.id))) {
+    const ids = new Set([item.attachmentId, item.signedAttachmentId, ...(item.attachments || []).map(t => t && t.id)].filter(Boolean));
+    for (const id of ids) {
+      if (inUse.has(id)) continue;
+      try { await window.storage.delete('attachment:' + id, true); } catch (e) {}
+    }
+  }
+  if (purgedInvoices.length) await syncList('purged-invoices');
+  await saveTrash();
+  return items.length - done.size;
 }
 
 async function emptyAllTrash() {
@@ -4689,27 +4700,9 @@ async function emptyAllTrash() {
   if (!accessibleItems || accessibleItems.length === 0) return;
 
   showConfirmModal('❌ Xoá sạch Thùng rác?', `Bạn có chắc chắn muốn xoá vĩnh viễn ${accessibleItems.length} mục trong Thùng rác? Hành động này không thể hoàn tác.`, async () => {
-    const removeIds = new Set(accessibleItems.map(i => i.id));
-    for (const item of accessibleItems) {
-      if (item.itemType === 'document' || !item.itemType) {
-        await window.storage.deleteVoucherCloud(item.id);
-      }
-      if (item.attachmentId) {
-        try { await window.storage.delete('attachment:' + item.attachmentId, true); } catch (e) {}
-      }
-      if (item.signedAttachmentId) {
-        try { await window.storage.delete('attachment:' + item.signedAttachmentId, true); } catch (e) {}
-      }
-      if (item.attachments && item.attachments.length > 0) {
-        for (const a of item.attachments) {
-          try { await window.storage.delete('attachment:' + a.id, true); } catch (e) {}
-        }
-      }
-    }
-    STATE.trash = (STATE.trash || []).filter(i => !removeIds.has(i.id));
-    await saveTrash();
+    const failed = await purgeTrashItems(accessibleItems);
     render();
-    showToast('Đã xoá sạch các mục trong Thùng rác!');
+    showToast(failed ? `⚠️ Còn ${failed} mục chưa xoá được do lỗi kết nối, vui lòng thử lại` : 'Đã xoá sạch các mục trong Thùng rác!');
   });
 }
 
@@ -4724,29 +4717,33 @@ async function autoPurgeExpiredTrash() {
 
   if (expired.length === 0) return;
 
-  for (const item of expired) {
-    if (item.attachmentId) {
-      try { await window.storage.delete('attachment:' + item.attachmentId, true); } catch (e) {}
-    }
-    if (item.signedAttachmentId) {
-      try { await window.storage.delete('attachment:' + item.signedAttachmentId, true); } catch (e) {}
-    }
-    if (item.attachments && item.attachments.length > 0) {
-      for (const a of item.attachments) {
-        try { await window.storage.delete('attachment:' + a.id, true); } catch (e) {}
-      }
-    }
-  }
-
-  STATE.trash = STATE.trash.filter(item => {
-    if (!item.deletedAt) return true;
-    return (now - new Date(item.deletedAt).getTime()) <= thirtyDaysMs;
-  });
-
-  await saveTrash();
+  await purgeTrashItems(expired);
 }
 
 /* ===================== VIEW: INVOICES ===================== */
+// Khoá so sánh tên người thụ hưởng: không phân biệt hoa/thường, khoảng trắng thừa, kiểu gõ dấu
+function benKey(s) {
+  return String(s || '').normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+// Gom các tên người thụ hưởng trong Kho (bỏ mục Chi hộ). Mỗi tên lấy cách viết hay dùng nhất.
+function getBeneficiaryGroups(records, includeChiHo = true) {
+  const chiHo = new Set((STATE.chiHoList || []).map(benKey));
+  const map = new Map();
+  (records || []).forEach(r => {
+    const key = benKey(r.beneficiaryName);
+    if (!key || (!includeChiHo && chiHo.has(key))) return;
+    const g = map.get(key) || { key, count: 0, spellings: new Map() };
+    const name = String(r.beneficiaryName).replace(/\s+/g, ' ').trim();
+    g.count++;
+    g.spellings.set(name, (g.spellings.get(name) || 0) + 1);
+    map.set(key, g);
+  });
+  return [...map.values()].map(g => ({
+    key: g.key, count: g.count,
+    name: [...g.spellings.entries()].sort((x, y) => y[1] - x[1])[0][0]
+  })).sort((x, y) => x.name.localeCompare(y.name, 'vi'));
+}
+
 function getFilteredInvoices() {
   const monthFilter = STATE._invMonthFilter || 'all';
   const requesterFilter = STATE._invRequesterFilter || 'all';
@@ -4758,7 +4755,8 @@ function getFilteredInvoices() {
   records = deduplicateInvoiceRecords(records);
   if (monthFilter !== 'all') records = records.filter(r => monthKey(r.date || r.uploadedAt) === monthFilter);
   if (requesterFilter !== 'all') records = records.filter(r => r.requesterName === requesterFilter);
-  if (beneficiaryFilter !== 'all') records = records.filter(r => (r.beneficiaryName || '(chưa rõ)') === beneficiaryFilter);
+  if (beneficiaryFilter === '__none__') records = records.filter(r => !benKey(r.beneficiaryName));
+  else if (beneficiaryFilter !== 'all') records = records.filter(r => benKey(r.beneficiaryName) === beneficiaryFilter);
   if (statusFilter !== 'all') records = records.filter(r => getInvoiceRecordStatus(r).key === statusFilter);
   if (searchQuery) {
     records = records.filter(r => {
@@ -4800,6 +4798,7 @@ function getFilteredInvoices() {
   return records;
 }
 
+const INV_PAGE_SIZE = 100;
 function renderInvoiceTableHtml(records, selected) {
   const allSelectedOnPage = records.length > 0 && records.every(r => selected.includes(r.id));
   if (records.length === 0) {
@@ -4827,7 +4826,7 @@ function renderInvoiceTableHtml(records, selected) {
         </tr>
       </thead>
       <tbody>
-        ${records.map(r => {
+        ${records.slice(0, STATE._invShowCount || INV_PAGE_SIZE).map(r => {
           const st = getInvoiceRecordStatus(r);
           const isLocked = r.isLocked !== false;
           const lockAttr = isLocked ? 'readonly tabindex="-1"' : '';
@@ -4867,6 +4866,11 @@ function renderInvoiceTableHtml(records, selected) {
                 ${(STATE.chiHoList || []).map(c => `<option value="${c.replace(/"/g, '&quot;')}" ${c === r.beneficiaryName ? 'selected' : ''}>${c}</option>`).join('')}
                 <option value="__add_new__">➕ Thêm mục mới...</option>
               </select>
+              <select class="inv-ben-select" data-invbenpick="${r.id}" ${lockAttr} style="width:100%;margin-top:4px;padding:3px 4px;border-radius:4px;font-size:11px;border:1px solid var(--line);color:var(--ink-soft);background:var(--bg-card);">
+                <option value="">— Chọn nhanh người thụ hưởng —</option>
+                ${r.beneficiaryName ? `<option value="${escapeHtml(r.beneficiaryName)}" selected>${escapeHtml(r.beneficiaryName)}</option>` : ''}
+                <option value="__type_new__">✏️ Nhập tên mới...</option>
+              </select>
             </td>
             <td><span class="badge ${st.cls} badge-pill" title="${st.label}">${st.label}</span></td>
             <td style="white-space:nowrap;">
@@ -4896,7 +4900,13 @@ function renderInvoiceTableHtml(records, selected) {
           </tr>`;
         }).join('')}
       </tbody>
-    </table>`;
+    </table>
+    ${records.length > (STATE._invShowCount || INV_PAGE_SIZE) ? `
+      <div style="display:flex;gap:10px;justify-content:center;align-items:center;padding:14px;font-size:13px;color:var(--ink-soft);">
+        <span>Đang hiển thị <b>${STATE._invShowCount || INV_PAGE_SIZE}</b> / <b>${records.length}</b> hoá đơn (bộ lọc và ô tìm kiếm vẫn tìm trong toàn bộ kho)</span>
+        <button type="button" class="btn btn-outline btn-sm" id="inv-show-more">Hiển thị thêm ${INV_PAGE_SIZE}</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="inv-show-all">Hiển thị tất cả</button>
+      </div>` : ''}`;
 }
 
 function renderInvoices() {
@@ -4916,7 +4926,8 @@ function renderInvoices() {
 
   const allMonths = [...new Set(accessibleInvoices.map(r => monthKey(r.date || r.uploadedAt)))].sort((a, b) => a < b ? 1 : -1);
   const allRequesters = [...new Set(accessibleInvoices.map(r => r.requesterName))].sort((a, b) => a.localeCompare(b));
-  const allBeneficiaries = [...new Set(accessibleInvoices.map(r => r.beneficiaryName || '(chưa rõ)'))].sort((a, b) => a.localeCompare(b));
+  const allBeneficiaries = getBeneficiaryGroups(accessibleInvoices);
+  const unnamedCount = accessibleInvoices.filter(r => !benKey(r.beneficiaryName)).length;
 
   const knownGroupsFromUsers = (STATE.users || []).map(u => getUserGroup(u));
   const knownGroupsFromInvoices = (STATE.invoices || []).map(r => getInvoiceGroup(r));
@@ -4981,7 +4992,8 @@ function renderInvoices() {
       </select>
       <select id="filter-inv-beneficiary" style="flex:1 1 0;min-width:0;">
         <option value="all">Tất cả người thụ hưởng</option>
-        ${allBeneficiaries.map(b => `<option value="${b}" ${beneficiaryFilter === b ? 'selected' : ''}>${b}</option>`).join('')}
+        ${unnamedCount ? `<option value="__none__" ${beneficiaryFilter === '__none__' ? 'selected' : ''}>⚠️ Chưa có người thụ hưởng (${unnamedCount})</option>` : ''}
+        ${allBeneficiaries.map(b => `<option value="${escapeHtml(b.key)}" ${beneficiaryFilter === b.key ? 'selected' : ''}>${escapeHtml(b.name)} (${b.count})</option>`).join('')}
       </select>
       <select id="filter-inv-status" style="flex:1 1 0;min-width:0;">
         <option value="all">Tất cả trạng thái</option>
@@ -6701,9 +6713,33 @@ function setupInvoiceTopScrollbar() {
   main.onscroll = () => { if (syncing) return; syncing = true; top.scrollLeft = main.scrollLeft; syncing = false; };
 }
 
+function clearLoginState() {
+  if (STATE._pinTimerInterval) {
+    clearInterval(STATE._pinTimerInterval);
+    STATE._pinTimerInterval = null;
+  }
+  STATE.isLoggedIn = false;
+  STATE.currentUserId = null;
+  STATE.loginStep = 1;
+  STATE.pendingUser = null;
+  try {
+    sessionStorage.clear();
+    localStorage.removeItem('CPC1_LOGGED_IN');
+    localStorage.removeItem('cpc1_is-logged-in');
+    localStorage.removeItem('cpc1_current-user-id');
+  } catch (e) {}
+}
+
 function render() {
   const app = document.getElementById('app');
   if (!app) return;
+  invalidateInvoiceStatusCache();
+
+  // Tài khoản đang dùng vừa bị xoá ở máy khác -> đăng xuất (trước đây bị chuyển thành tài khoản đầu danh sách)
+  if (STATE.isLoggedIn && !STATE.users.some(u => u.id === STATE.currentUserId)) {
+    clearLoginState();
+    showToast('Tài khoản này không còn trong hệ thống, bạn đã được đăng xuất');
+  }
 
   if (!STATE.isLoggedIn) {
     app.innerHTML = renderLoginScreen();
@@ -7084,21 +7120,7 @@ function attachHandlers() {
   const logoutBtn = document.getElementById('logout-btn');
   if (logoutBtn) {
     logoutBtn.addEventListener('click', () => {
-      if (STATE._pinTimerInterval) {
-        clearInterval(STATE._pinTimerInterval);
-        STATE._pinTimerInterval = null;
-      }
-      STATE.isLoggedIn = false;
-      STATE.currentUserId = null;
-      STATE.loginStep = 1;
-      STATE.pendingUser = null;
-      try {
-        sessionStorage.clear();
-        localStorage.removeItem('CPC1_LOGGED_IN');
-        localStorage.removeItem('cpc1_is-logged-in');
-        localStorage.removeItem('cpc1_current-user-id');
-      } catch (e) {}
-      window.storage.set('is-logged-in', 'false').catch(() => {});
+      clearLoginState();
       showToast('👋 Đã đăng xuất khỏi tài khoản thành công!');
       render();
     });
@@ -7382,7 +7404,6 @@ function attachHandlers() {
     
     if (!STATE.payees) STATE.payees = [];
     STATE.payees.unshift({ id: uid('p'), name, accountNumber: account, bankName: bank || '', isInternal: false });
-    STATE._rawStrPayees = JSON.stringify(STATE.payees);
     showToast('✓ Đã thêm vào danh bạ người nhận!');
     render();
     savePayees().catch(() => {});
@@ -7473,7 +7494,6 @@ function attachHandlers() {
       `Bạn có chắc chắn muốn xoá người nhận <b>"${escapeHtml(payeeName)}"</b> khỏi danh bạ người nhận tiền?`,
       async () => {
         STATE.payees = (STATE.payees || []).filter(p => p.id !== id);
-        STATE._rawStrPayees = JSON.stringify(STATE.payees);
         showToast('✓ Đã xoá khỏi danh bạ!');
         render();
         savePayees().catch(() => {});
@@ -7499,7 +7519,6 @@ function attachHandlers() {
     if (!name || !account) { showAlertModal('Thiếu thông tin', 'Vui lòng nhập tên và số tài khoản.'); return; }
     const p = STATE.payees.find(pp => pp.id === id);
     if (p) { p.name = name; p.accountNumber = account; p.bankName = bank || ''; }
-    STATE._rawStrPayees = JSON.stringify(STATE.payees);
     STATE.editingPayeeId = null;
     showToast('✓ Đã cập nhật thông tin người nhận!');
     render();
@@ -7666,10 +7685,8 @@ function attachHandlers() {
     pushCloudBtn.addEventListener('click', async () => {
       showToast('Đang đẩy dữ liệu lên Supabase Đám mây...');
       try {
-        await saveDocuments();
-        await saveInvoices();
-        await savePayees();
-        await saveUsers();
+        const results = [await saveDocuments(true), await saveInvoices(true), await savePayees(), await saveTrash(), await saveChiHoList(), await saveUsers()];
+        if (results.some(ok => ok === false)) throw new Error('Mất kết nối, một số thay đổi chưa gửi được. Hệ thống sẽ tự thử lại.');
         showToast('✓ Đã đồng bộ toàn bộ dữ liệu lên Supabase thành công!');
       } catch (err) {
         showAlertModal('Lỗi đồng bộ', 'Không thể đẩy dữ liệu lên Supabase: ' + err.message);
@@ -7734,6 +7751,11 @@ function attachHandlers() {
         try {
           const text = await file.text();
           await window.storage.importAll(text);
+          let backupDocs = [];
+          try { backupDocs = JSON.parse(JSON.parse(text).documents || '[]'); } catch (e) {}
+          for (const d of backupDocs) {
+            if (d && d.id) await window.storage.saveVoucherCloud(sanitizeVoucherForHash(d), true);
+          }
           await loadAll();
           showToast('✓ Đã phục hồi dữ liệu thành công');
           render();
@@ -7837,8 +7859,8 @@ function attachHandlers() {
         bank: null
       };
 
+      allowUserAgain(newUser);
       STATE.users.push(newUser);
-      STATE._rawStrUsers = JSON.stringify(STATE.users);
       showToast(`✓ Đã thêm nhân viên ${name} (${code}) thuộc ${group} thành công!`);
       render();
       saveUsers().catch(err => console.error(err));
@@ -7864,7 +7886,6 @@ function attachHandlers() {
 
         STATE.users = STATE.users.filter(u => u.id !== userId);
         STATE.users = ensureDefaultUsersMerged(STATE.users);
-        STATE._rawStrUsers = JSON.stringify(STATE.users);
 
         // 1. INSTANT UI UPDATE (0ms delay)
         showToast(`✓ Đã xoá nhân viên ${targetUser.name}`);
@@ -7925,9 +7946,9 @@ function attachHandlers() {
       targetUser.department = dept || 'Phòng Thương mại quốc tế';
       targetUser.group = group || 'Nhóm EXP';
       targetUser.role = role || 'employee';
+      allowUserAgain(targetUser);
 
       // 1. INSTANT UI UPDATE (0ms delay)
-      STATE._rawStrUsers = JSON.stringify(STATE.users);
       STATE.editingUserId = null;
       showToast(`✓ Đã cập nhật thông tin nhân viên ${name} thành công!`);
       render();
@@ -7946,7 +7967,6 @@ function attachHandlers() {
       showConfirmModal('Reset Mật khẩu & Mã PIN?', `Đặt lại Mật khẩu về 123 và Mã PIN về 1234 cho nhân viên ${targetUser.name} (${targetUser.employeeCode})?`, async () => {
         targetUser.password = '123';
         targetUser.pin = '1234';
-        STATE._rawStrUsers = JSON.stringify(STATE.users);
 
         // 1. INSTANT UI UPDATE (0ms delay)
         showToast(`✓ Đã reset MK (123) và PIN (1234) cho nhân viên ${targetUser.name}!`);
@@ -8191,15 +8211,49 @@ function attachInvoiceTableHandlers() {
         syncInvoiceRecordToDraftVouchers(rec).catch(() => {});
         saveInvoices().catch(err => console.error(err));
         addChiHoOption(newName); // lưu danh sách (nếu mới) + render lại
-        render();
         return;
       }
 
       if (!el.value) return;
       rec.beneficiaryName = el.value;
       syncInvoiceRecordToDraftVouchers(rec).catch(() => {});
-      saveInvoices().catch(err => console.error(err));
-      render();
+      saveInvoices(true).catch(err => console.error(err)); // chọn nhanh: gửi lên Cloud ngay
+      updateInvoiceTableView(true);
+      showToast('✓ Đã lưu: ' + el.value);
+    });
+  });
+
+  const showMore = document.getElementById('inv-show-more');
+  if (showMore) showMore.addEventListener('click', () => { STATE._invShowCount = (STATE._invShowCount || INV_PAGE_SIZE) + INV_PAGE_SIZE; updateInvoiceTableView(true); });
+  const showAll = document.getElementById('inv-show-all');
+  if (showAll) showAll.addEventListener('click', () => { STATE._invShowCount = 100000; updateInvoiceTableView(true); });
+
+  // Danh sách người thụ hưởng chỉ được nạp vào ô khi người dùng bấm vào (không tạo sẵn hàng chục nghìn lựa chọn)
+  const fillBenOptions = (el) => {
+    if (el.dataset.filled) return;
+    el.dataset.filled = '1';
+    const rec = STATE.invoices.find(r => r.id === el.dataset.invbenpick);
+    const cur = benKey(rec && rec.beneficiaryName);
+    el.innerHTML = '<option value="">— Chọn nhanh người thụ hưởng —</option>' +
+      getBeneficiaryGroups(getAccessibleInvoices(), false).map(b => `<option value="${escapeHtml(b.name)}" ${b.key === cur ? 'selected' : ''}>${escapeHtml(b.name)}</option>`).join('') +
+      '<option value="__type_new__">✏️ Nhập tên mới...</option>';
+  };
+  document.querySelectorAll('[data-invbenpick]').forEach(el => {
+    el.addEventListener('mousedown', () => fillBenOptions(el));
+    el.addEventListener('focus', () => fillBenOptions(el));
+    el.addEventListener('change', () => {
+      const rec = STATE.invoices.find(r => r.id === el.dataset.invbenpick);
+      if (!rec || !el.value) return;
+      let name = el.value;
+      if (name === '__type_new__') {
+        name = (window.prompt('Nhập tên người thụ hưởng:', rec.beneficiaryName || '') || '').replace(/\s+/g, ' ').trim();
+        if (!name) { el.value = ''; return; }
+      }
+      rec.beneficiaryName = name;
+      syncInvoiceRecordToDraftVouchers(rec).catch(() => {});
+      saveInvoices(true).catch(err => console.error(err));
+      updateInvoiceTableView(true);
+      showToast('✓ Đã chọn người thụ hưởng: ' + name);
     });
   });
 
@@ -8308,7 +8362,7 @@ function attachInvoiceTableHandlers() {
 
   const selAllBox = document.getElementById('inv-select-all');
   if (selAllBox) selAllBox.addEventListener('change', () => {
-    const ids = Array.from(document.querySelectorAll('.inv-select')).map(el => el.dataset.invsel);
+    const ids = getFilteredInvoices().map(r => r.id);
     if (!STATE.selectedInvoiceIds) STATE.selectedInvoiceIds = [];
     if (selAllBox.checked) {
       ids.forEach(id => { if (!STATE.selectedInvoiceIds.includes(id)) STATE.selectedInvoiceIds.push(id); });
@@ -8529,13 +8583,19 @@ function updateInvoiceActionBar() {
   }
 }
 
-function updateInvoiceTableView() {
+function updateInvoiceTableView(keepCount = false) {
+  if (!keepCount) STATE._invShowCount = INV_PAGE_SIZE;
+  invalidateInvoiceStatusCache();
   const records = getFilteredInvoices();
   const selected = STATE.selectedInvoiceIds || [];
   const wrapper = document.getElementById('invoice-table-wrapper');
+  const keepY = window.scrollY;
   if (wrapper) {
+    const hs = wrapper.scrollLeft;
     wrapper.innerHTML = renderInvoiceTableHtml(records, selected);
     attachInvoiceTableHandlers();
+    wrapper.scrollLeft = hs;
+    window.scrollTo(0, keepY);
   }
   updateInvoiceActionBar();
 
@@ -8927,7 +8987,7 @@ async function autoIndexUnscannedInvoices() {
 
   // 1. Invoices in Repo
   if (STATE.invoices && STATE.invoices.length > 0) {
-    const unscannedInvoices = STATE.invoices.filter(r => r.attachmentId && (!r.rawText || !r.statementRefs));
+    const unscannedInvoices = STATE.invoices.filter(r => r.attachmentId && !r.rawText && !r.textScanned);
     for (const r of unscannedInvoices) {
       try {
         const stored = await window.storage.get('attachment:' + r.attachmentId, true);
@@ -8938,10 +8998,11 @@ async function autoIndexUnscannedInvoices() {
         const mime = dataUrl.startsWith('data:image/') ? 'image/jpeg' : 'application/pdf';
         const file = new File([blob], r.fileName || 'invoice.pdf', { type: mime });
         const extracted = await extractInvoiceDataFromPdfFile(file, dataUrl);
+        r.textScanned = true; // đã quét 1 lần, không quét lại mỗi lần mở web
+        changedInvoices = true;
         if (extracted) {
           if (extracted.rawText) r.rawText = extracted.rawText;
           if (extracted.statementRefs) r.statementRefs = extracted.statementRefs;
-          changedInvoices = true;
         }
       } catch (e) {
         console.warn('Auto index invoice error:', r.fileName, e);
@@ -8954,7 +9015,7 @@ async function autoIndexUnscannedInvoices() {
     for (const doc of STATE.documents) {
       if (!doc.attachments || doc.attachments.length === 0) continue;
       for (const att of doc.attachments) {
-        if (att.id && (!att.rawText || !att.statementRefs)) {
+        if (att.id && !att.rawText && !att.textScanned) {
           try {
             const stored = await window.storage.get('attachment:' + att.id, true);
             if (!stored || !stored.value) continue;
@@ -8964,10 +9025,11 @@ async function autoIndexUnscannedInvoices() {
             const mime = dataUrl.startsWith('data:image/') ? 'image/jpeg' : 'application/pdf';
             const file = new File([blob], att.fileName || 'file.pdf', { type: mime });
             const extracted = await extractInvoiceDataFromPdfFile(file, dataUrl);
+            att.textScanned = true;
+            changedDocs = true;
             if (extracted) {
               if (extracted.rawText) att.rawText = extracted.rawText;
               if (extracted.statementRefs) att.statementRefs = extracted.statementRefs;
-              changedDocs = true;
             }
           } catch (e) {
             console.warn('Auto index doc att error:', att.fileName, e);
@@ -8998,9 +9060,7 @@ async function initApp() {
   if (!STATE._voucherRetryIntervalBound) {
     STATE._voucherRetryIntervalBound = true;
     setInterval(() => {
-      if (STATE._voucherWriteRetryCount && STATE._voucherWriteRetryCount.size > 0) {
-        saveDocuments();
-      }
+      retryUnsynced();
     }, 30000);
   }
 }

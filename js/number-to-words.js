@@ -168,11 +168,11 @@ function vietnameseWordsToNumber(str) {
       groupVal = 0;
       currentNum = 0;
     } else if (tok === 'tram') {
-      if (currentNum === 0) currentNum = 1;
+      if (currentNum === 0 && tokens[i - 1] !== 'khong') currentNum = 1;
       groupVal += currentNum * 100;
       currentNum = 0;
     } else if (tok === 'muoi') {
-      if (currentNum === 0) currentNum = 1;
+      if (currentNum === 0 && tokens[i - 1] !== 'khong') currentNum = 1;
       groupVal += currentNum * 10;
       currentNum = 0;
     } else if (tok === 'linh' || tok === 'le') {
