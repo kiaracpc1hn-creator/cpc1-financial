@@ -1737,3 +1737,9 @@ input:focus, select:focus, textarea:focus {
 .nav-item:hover {
   transform: translateX(3px);
 }
+
+/* Tất cả mẫu phiếu in (ĐNTT, Tạm ứng, Hoàn ứng, Phiếu trình) dùng font Times New Roman */
+.doc-preview,
+.doc-preview *:not(.stamp-mark) {
+  font-family: 'Times New Roman', Times, serif !important;
+}
