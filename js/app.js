@@ -5816,11 +5816,11 @@ function renderPaymentPaper(doc) {
       .bm01 tbody td{border-top:none;border-bottom:none;vertical-align:top;}
       .bm01 tbody tr:last-child td{border-bottom:1px solid #000;}
       .bm01 tr.bm01-total td{border-top:1px solid #000;}
-      .bm01 .bm01-inv{display:flex;justify-content:space-between;gap:6px;white-space:nowrap;}
+      .bm01 .bm01-inv{display:flex;justify-content:center;gap:.45em;white-space:nowrap;}
       .bm01 .bm01-box{display:inline-flex;align-items:center;justify-content:center;width:1.15em;height:1.15em;border:1px solid #000;margin-left:6px;vertical-align:-.15em;font-size:.95em;font-weight:700;line-height:1;}
       .bm01 .bm01-pay{display:flex;align-items:center;gap:3.2em;margin:14px 0 10px;}
       .bm01 .bm01-dotrow{display:flex;gap:4px;margin-bottom:3px;}
-      .bm01 .bm01-dots{flex:1;border-bottom:1px dotted #000;font-weight:700;min-height:1.2em;}
+      .bm01 .bm01-dots{flex:1;border-bottom:1px dotted #000;font-weight:400;font-size:1em;min-height:1.2em;}
       .bm01 .bm01-date{text-align:right;font-style:italic;margin:16px 0 6px;}
       .bm01 .bm01-sign{display:grid;grid-template-columns:repeat(4,1fr);text-align:center;font-weight:700;font-size:.92em;}
       .bm01 .bm01-sign .sp{height:5.5em;display:flex;align-items:center;justify-content:center;}
@@ -5866,7 +5866,7 @@ function renderPaymentPaper(doc) {
     ${dotted('Tại ngân hàng:', payee.bankName)}
     <div class="bm01-date">Hà nội, ${fmtDateLongNoPad(doc.documentDate)}</div>
     <div class="bm01-sign">
-      ${['Người đề nghị', 'Phụ trách bộ phận', 'Kế toán trưởng', 'Thủ trưởng đv'].map((role, i) => {
+      ${['Người đề nghị', 'Phụ trách bộ phận', 'Kế toán trưởng', 'Thủ trưởng đơn vị'].map((role, i) => {
         const stamp = doc.status === 'signed' && i < 2;
         return `<div><div>${role}</div><div class="sp">${stamp ? '<div class="stamp-mark">ĐÃ<br>KÝ</div>' : ''}</div><div class="nm">${i === 0 ? escapeHtml(doc.requesterName || '') : ''}</div></div>`;
       }).join('')}
