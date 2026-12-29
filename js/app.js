@@ -105,7 +105,8 @@ const SYNC_LISTS = {
   'hoaDonList': { field: 'hoaDonList', id: x => String(x).trim().toLowerCase(), append: true },
   'tag-colors': { field: 'tagColors', id: x => x.k, append: true },
   'deleted-user-keys': { field: 'deletedUserKeys', id: x => String(x), append: true },
-  'purged-invoices': { field: 'purgedInvoices', id: recId, append: true }
+  'purged-invoices': { field: 'purgedInvoices', id: recId, append: true },
+  'dup-ignored': { field: 'dupIgnored', id: x => x.k, append: true }
 };
 const _listBase = {};          // key -> chuỗi JSON bản gốc (null = chưa biết)
 const _listStamp = {};         // key -> mốc thời gian của bản Cloud đang giữ
@@ -345,7 +346,7 @@ async function loadAll() {
   STATE.users = [];
   // "Đã xoá" trước, rồi mới tới danh sách tài khoản
   const keysOk = await loadList('deleted-user-keys');
-  const [usersOk] = await Promise.all(['users', 'trash', 'invoice-texts', 'invoices', 'payees', 'chiHoList', 'hoaDonList', 'tag-colors', 'purged-invoices'].map(loadList));
+  const [usersOk] = await Promise.all(['users', 'trash', 'invoice-texts', 'invoices', 'payees', 'chiHoList', 'hoaDonList', 'tag-colors', 'purged-invoices', 'dup-ignored'].map(loadList));
   attachInvoiceTexts();
   collectInvoiceTexts(); // chuyển chữ PDF từ dữ liệu cũ sang danh sách riêng
   if (_textsDirty || (STATE.invoices || []).some(r => r.rawText) && _listBase['invoices'] && /"rawText"/.test(_listBase['invoices'])) { _listDirty.add('invoices'); _listDirty.add('invoice-texts'); }
@@ -1922,8 +1923,9 @@ function isSameInvoiceNo(inv1, inv2) {
   const parts1 = s1.split(/[|]/).map(p => p.trim()).filter(Boolean);
   const parts2 = s2.split(/[|]/).map(p => p.trim()).filter(Boolean);
 
-  const num1 = parts1[parts1.length - 1];
-  const num2 = parts2[parts2.length - 1];
+  // Bỏ số 0 ở đầu: "00002862" và "2862" là cùng một số hoá đơn
+  const num1 = (parts1[parts1.length - 1] || '').replace(/^0+(?=\d)/, '');
+  const num2 = (parts2[parts2.length - 1] || '').replace(/^0+(?=\d)/, '');
 
   const series1 = parts1.length > 1 ? parts1[0] : '';
   const series2 = parts2.length > 1 ? parts2[0] : '';
@@ -2200,80 +2202,96 @@ function renderFormDuplicateBanner(doc) {
   }
 }
 
+// Khoá so sánh số hoá đơn: không phân biệt hoa/thường, khoảng trắng, số 0 ở đầu ("1C26TAA|00002862" = "1c26taa | 2862")
+function dupInvoiceKey(invNo) {
+  const parts = String(invNo || '').toLowerCase().replace(/\s+/g, '').split('|').filter(Boolean);
+  if (!parts.length) return '';
+  parts[parts.length - 1] = parts[parts.length - 1].replace(/^0+(?=\d)/, '');
+  return parts.join('|');
+}
+
+// Gom cảnh báo theo CẶP PHIẾU có chung hoá đơn (thay vì liệt kê từng hoá đơn)
 function getGlobalDuplicateWarnings() {
-  const warnings = [];
-  const seenMap = {};
   const trashDocIds = new Set((STATE.trash || []).map(t => t.id));
-  // Chỉ quét trong phạm vi phiếu mà tài khoản đang xem có quyền truy cập
-  // (phiếu của chính mình + cùng nhóm; Admin/Kế toán trưởng/Giám đốc xem toàn bộ),
-  // để tránh lộ thông tin phiếu của người/nhóm khác qua cảnh báo trùng lặp.
-  const visibleDocs = getAccessibleDocuments();
-
-  for (const d of visibleDocs) {
-    if (d.status === 'cancelled') continue;
-    if (trashDocIds.has(d.id)) continue;
-    const items = [...(d.items || []), ...(d.spentItems || [])];
-    for (const it of items) {
-      if (!it.invoiceNo || !it.invoiceNo.trim()) continue;
-      const invNo = it.invoiceNo.trim();
-      const key = invNo.toLowerCase();
-      if (!seenMap[key]) seenMap[key] = [];
-      seenMap[key].push({ doc: d, item: it, invoiceNo: invNo });
+  const byInvoice = new Map(); // khoá HĐ -> Map(docId -> {doc, items})
+  for (const d of getAccessibleDocuments()) {
+    if (d.status === 'cancelled' || trashDocIds.has(d.id)) continue;
+    for (const it of [...(d.items || []), ...(d.spentItems || [])]) {
+      const k = dupInvoiceKey(it.invoiceNo);
+      if (!k || k.replace(/\D/g, '').length < 3) continue;
+      if (!byInvoice.has(k)) byInvoice.set(k, new Map());
+      const m = byInvoice.get(k);
+      if (!m.has(d.id)) m.set(d.id, { doc: d, item: it });
     }
   }
+  const groups = new Map();
+  byInvoice.forEach((m, k) => {
+    if (m.size < 2) return;
+    const entries = [...m.values()].sort((x, y) => new Date(x.doc.createdAt || 0) - new Date(y.doc.createdAt || 0));
+    const gk = entries.map(e => e.doc.id).sort().join('+');
+    if (!groups.has(gk)) groups.set(gk, { key: gk, docs: entries.map(e => e.doc), invoices: [] });
+    groups.get(gk).invoices.push({ k, invoiceNo: entries[0].item.invoiceNo.trim(), amounts: entries.map(e => Number(e.item.amount) || 0) });
+  });
+  const ignored = new Set((STATE.dupIgnored || []).map(x => x.k));
+  return [...groups.values()]
+    .map(g => ({ ...g, ignoreKey: g.key + '#' + g.invoices.map(i => i.k).sort().join(',') }))
+    .filter(g => !ignored.has(g.ignoreKey))
+    .map(g => ({ ...g, allSigned: g.docs.every(d => d.status === 'signed') }))
+    .sort((x, y) => (y.allSigned - x.allSigned) || (y.invoices.length - x.invoices.length));
+}
 
-  for (const key in seenMap) {
-    const list = seenMap[key];
-    if (list.length > 1) {
-      const docIds = new Set();
-      const uniqueDocs = [];
-      for (const entry of list) {
-        if (!docIds.has(entry.doc.id)) {
-          docIds.add(entry.doc.id);
-          uniqueDocs.push(entry);
-        }
-      }
-      if (uniqueDocs.length > 1) {
-        warnings.push({
-          invoiceNo: list[0].invoiceNo,
-          entries: uniqueDocs
-        });
-      }
-    }
-  }
-
-  return warnings;
+function canDismissDuplicates() {
+  const u = currentUser();
+  return !!u && ['admin', 'chief_accountant', 'director'].includes(u.role);
 }
 
 function renderGlobalDuplicateWarningBannerHtml() {
-  const globalWarnings = getGlobalDuplicateWarnings();
-  if (globalWarnings.length === 0) return '';
+  const groups = getGlobalDuplicateWarnings();
+  if (groups.length === 0) return '';
+  const totalInv = groups.reduce((s, g) => s + g.invoices.length, 0);
+  const signedPairs = groups.filter(g => g.allSigned).length;
+  const canDismiss = canDismissDuplicates();
+  const open = !!STATE._dupBannerOpen;
 
-  const totalDuplicates = globalWarnings.length;
+  const docTag = d => {
+    const st = STATUS_LABEL[d.status] || d.status;
+    const signed = d.status === 'signed';
+    return `<a href="javascript:void(0)" data-open="${d.id}" title="Mở phiếu" style="color:#9F1239;font-weight:700;text-decoration:underline;white-space:nowrap;">${escapeHtml(d.docNo || d.formCode || '')}</a>
+      <span style="color:#64748B;">(${fmtDate(d.documentDate)} · ${escapeHtml(d.requesterName || '')} ·</span>
+      <span style="font-weight:700;color:${signed ? '#B91C1C' : '#C2410C'};">${st}</span><span style="color:#64748B;">)</span>`;
+  };
 
-  const warningListHtml = globalWarnings.map(g => {
-    const docsDetailHtml = g.entries.map(e => {
-      const typeLabel = DOC_TYPES[e.doc.type] ? DOC_TYPES[e.doc.type].label : 'Phiếu';
-      const statusLabel = STATUS_LABEL[e.doc.status] || e.doc.status;
-      const code = e.doc.docNo || e.doc.formCode;
-      return `mã phiếu <b>${code}</b> (${typeLabel}) lập ngày ${fmtDate(e.doc.documentDate)} [<span style="color:#C2410C;font-weight:700;">${statusLabel}</span> - ${e.doc.requesterName}]`;
-    }).join(' và ');
-
-    return `<li style="margin-bottom:6px;">Hoá đơn <b>"${g.invoiceNo}"</b> ➔ Đã nằm trong <b>${g.entries.length} phiếu</b>: ${docsDetailHtml}</li>`;
-  }).join('');
+  const groupHtml = g => {
+    const sameAmount = g.invoices.every(i => i.amounts.every(a => a === i.amounts[0]));
+    return `
+    <div style="background:#fff;border:1px solid ${g.allSigned ? '#FCA5A5' : '#FED7AA'};border-left:4px solid ${g.allSigned ? '#DC2626' : '#F97316'};border-radius:8px;padding:10px 12px;margin-bottom:8px;">
+      <div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start;">
+        <div style="font-size:13px;line-height:1.7;flex:1;min-width:0;">
+          ${g.allSigned ? '<span style="background:#DC2626;color:#fff;border-radius:4px;padding:1px 6px;font-size:11px;font-weight:700;margin-right:6px;">CẢ 2 PHIẾU ĐÃ KÝ</span>' : ''}
+          ${g.docs.map(docTag).join('<span style="margin:0 6px;color:#94A3B8;">⇄</span>')}
+          <div style="color:#881337;">Chung <b>${g.invoices.length} hoá đơn</b>${sameAmount ? ', số tiền giống nhau' : ', <b>số tiền khác nhau</b>'}:</div>
+        </div>
+        ${canDismiss ? `<button type="button" class="btn btn-ghost btn-sm" data-dupignore="${escapeHtml(g.ignoreKey)}" title="Chỉ Admin / Kế toán trưởng / Giám đốc" style="font-size:11.5px;white-space:nowrap;flex-shrink:0;border:1px solid #CBD5E1;">✓ Đã kiểm tra, không phải trùng</button>` : ''}
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;">
+        ${g.invoices.map(i => `<span title="Số tiền: ${i.amounts.map(a => a.toLocaleString('vi-VN')).join(' / ')}" style="background:#FFF1F2;border:1px solid #FECDD3;border-radius:999px;padding:1px 9px;font-size:12px;color:#9F1239;font-weight:600;">${escapeHtml(i.invoiceNo)}</span>`).join('')}
+      </div>
+    </div>`;
+  };
 
   return `
-    <div class="dup-alert-banner global-dup-alert" style="background:#FFF1F2;border:1.5px solid #F43F5E;border-radius:12px;padding:16px 20px;margin:16px 0;display:flex;align-items:flex-start;gap:14px;box-shadow:0 4px 16px rgba(244,63,94,0.15);animation:fadeIn 0.25s ease;">
-      <span style="font-size:26px;line-height:1;">🚨</span>
-      <div style="flex:1;">
-        <b style="color:#9F1239;font-size:15px;display:block;margin-bottom:4px;">🚨 CẢNH BÁO TRÙNG LẶP HOÁ ĐƠN LÀM ĐNTT</b>
-        <p style="margin:0 0 8px;font-size:13px;color:#881337;line-height:1.5;">
-          Phát hiện <b>${totalDuplicates} hoá đơn</b> bị trùng lặp. Vui lòng kiểm tra lại trước khi trình ký để tránh chi trả 2 lần:
-        </p>
-        <ul style="margin:0;padding-left:20px;font-size:13px;color:#9F1239;line-height:1.55;">
-          ${warningListHtml}
-        </ul>
+    <div class="dup-alert-banner global-dup-alert" style="background:#FFF1F2;border:1.5px solid #F43F5E;border-radius:12px;padding:14px 18px;margin:16px 0;box-shadow:0 4px 16px rgba(244,63,94,0.12);">
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+        <span style="font-size:24px;line-height:1;">🚨</span>
+        <div style="flex:1;min-width:240px;">
+          <b style="color:#9F1239;font-size:15px;">CẢNH BÁO TRÙNG LẶP HOÁ ĐƠN LÀM ĐNTT</b>
+          <div style="font-size:13px;color:#881337;margin-top:2px;">
+            <b>${totalInv} hoá đơn</b> nằm trong <b>${groups.length} cặp phiếu</b>${signedPairs ? ` — trong đó <b style="color:#B91C1C;">${signedPairs} cặp cả 2 phiếu đều đã ký</b> (nguy cơ chi trả 2 lần)` : ''}. Bấm mã phiếu để mở và kiểm tra.
+          </div>
+        </div>
+        <button type="button" class="btn btn-outline btn-sm" id="dup-banner-toggle">${open ? 'Thu gọn ▲' : 'Xem chi tiết ▼'}</button>
       </div>
+      ${open ? `<div style="margin-top:12px;">${groups.map(groupHtml).join('')}</div>` : ''}
     </div>`;
 }
 
@@ -7429,6 +7447,19 @@ function attachHandlers() {
   }));
 
   // Open doc detail
+  const dupToggle = document.getElementById('dup-banner-toggle');
+  if (dupToggle) dupToggle.addEventListener('click', () => { STATE._dupBannerOpen = !STATE._dupBannerOpen; render(); });
+  document.querySelectorAll('[data-dupignore]').forEach(el => el.addEventListener('click', () => {
+    if (!canDismissDuplicates()) return;
+    showConfirmModal('Xác nhận không phải trùng?', 'Cặp phiếu này sẽ không còn hiện trong cảnh báo với mọi tài khoản. Nếu sau này 2 phiếu có thêm hoá đơn chung khác, cảnh báo sẽ hiện lại.', () => {
+      const u = currentUser();
+      STATE.dupIgnored = [...(STATE.dupIgnored || []), { k: el.dataset.dupignore, by: `${u.name} (${u.employeeCode || ''})`, at: new Date().toISOString() }];
+      syncList('dup-ignored');
+      render();
+      showToast('✓ Đã ghi nhận: cặp phiếu này không phải trùng');
+    });
+  }));
+
   document.querySelectorAll('[data-open]').forEach(el => el.addEventListener('click', (e) => {
     e.stopPropagation();
     STATE.selectedId = el.dataset.open;
