@@ -1099,7 +1099,7 @@ async function printDoc(doc) {
   let pageHmm = pageFormat === 'a4' ? 297 : 210;
 
   const printCSS = `
-    .pdf-render-root{background:#fff;font-family:'Source Serif 4', Georgia, serif;}
+    .pdf-render-root{background:#fff;font-family:'Times New Roman', Times, serif;}
     .pdf-render-root .doc-preview{padding:16px 20px;max-width:100%;border:none;box-shadow:none;}
     .pdf-render-root .doc-title-red{font-size:${pageFormat === 'a4' ? '18px' : '16px'};margin:4px 0 10px;}
     .pdf-render-root .doc-subject{font-size:${pageFormat === 'a4' ? '12px' : '11px'};margin-bottom:12px;}
@@ -1116,6 +1116,7 @@ async function printDoc(doc) {
     .pdf-render-root .sign-box .name{font-size:${pageFormat === 'a4' ? '10.5px' : '9px'};}
     .pdf-render-root .sign-space{height:${pageFormat === 'a4' ? '75px' : '60px'};}
     .pdf-render-root .stamp-mark{width:${pageFormat === 'a4' ? '42px' : '36px'};height:${pageFormat === 'a4' ? '42px' : '36px'};font-size:${pageFormat === 'a4' ? '8px' : '7px'};border-width:2px;margin:0 auto;}
+    .pdf-render-root .bm01{font-size:${pageFormat === 'a4' ? '13px' : '11px'};padding:14px 18px;}
     .pdf-render-root .diff-box{font-size:${pageFormat === 'a4' ? '11px' : '10px'};padding:8px 10px;}
   `;
 
@@ -1186,6 +1187,7 @@ function printDocInNewTab(doc) {
   @page { size: ${pageSizeCss}; margin: 10mm; }
   html, body { background:#fff; margin:0; padding:0; }
   .doc-preview { border:none; box-shadow:none; max-width:100%; margin:0 auto; }
+  .doc-preview.bm01 { padding:0; font-size:${pageFormat === 'a4' ? '13px' : '11.5px'}; }
   @media print {
     html, body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   }
@@ -5772,7 +5774,108 @@ function computeBodyBlock(doc) {
   return '';
 }
 
+/* ----- Mẫu in BM-01/KT-CPC1HN: Giấy đề nghị thanh toán (mẫu giấy mới) ----- */
+// "1C26THS|00011708" -> ký hiệu "C26THS", số "11708" (như mẫu giấy: bỏ số loại HĐ đầu ký hiệu và số 0 ở đầu)
+function splitInvoiceNoForPaper(invoiceNo) {
+  const s = String(invoiceNo || '').trim();
+  if (!s.includes('|')) return null;
+  const [series, num] = s.split('|').map(x => x.trim());
+  return { series: series.replace(/^\d(?=[A-Z]\d{2})/i, ''), num: num.replace(/^0+(?=\d)/, '') };
+}
+function fmtDateLongNoPad(d) {
+  const f = d ? fmtDate(d) : '';
+  const p = f.split('/');
+  if (p.length !== 3) return 'ngày ... tháng ... năm ...';
+  return `ngày ${parseInt(p[0], 10)} tháng ${parseInt(p[1], 10)} năm ${p[2]}`;
+}
+function renderPaymentPaper(doc) {
+  const total = computeTotal(doc);
+  const items = doc.items || [];
+  const money = v => (Number(v) || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 });
+  const isTransfer = doc.paymentMethod !== 'cash';
+  const payee = isTransfer && doc.payeeId ? (STATE.payees.find(pp => pp.id === doc.payeeId) || {}) : {};
+  const box = on => `<span class="bm01-box">${on ? '✓' : ''}</span>`;
+  const dotted = (label, value) => `<div class="bm01-dotrow"><span>${label}</span><span class="bm01-dots">${value ? escapeHtml(value) : ''}</span></div>`;
+  const words = numberToWords(total, doc.currency).replace(/\s*chẵn\.?\s*$/i, '').replace(/\.\s*$/, '').replace(/,/g, '');
+  const reason = doc.contentSummary || doc.reason || '';
+  return `
+  <div class="doc-preview bm01">
+    <style>
+      .bm01{font-family:'Times New Roman',Times,serif;color:#000;font-size:14px;line-height:1.45;}
+      .bm01, .bm01 *:not(.stamp-mark){font-family:'Times New Roman',Times,serif !important;}
+      .bm01 .bm01-head{display:grid;grid-template-columns:auto 1fr auto;align-items:start;gap:10px;margin-bottom:10px;}
+      .bm01 .bm01-head img{height:3.4em;width:auto;display:block;}
+      .bm01 .bm01-title{text-align:center;font-weight:700;font-size:1.35em;padding-top:.7em;letter-spacing:.01em;}
+      .bm01 .bm01-code{font-style:italic;font-size:.78em;text-align:right;line-height:1.35;white-space:nowrap;}
+      .bm01 .bm01-kg{display:grid;grid-template-columns:38% 1fr;margin-bottom:6px;}
+      .bm01 .bm01-kg b{font-size:.85em;}
+      .bm01 p{margin:0 0 4px;}
+      .bm01 table{width:100%;border-collapse:collapse;margin:4px 0 8px;}
+      .bm01 th,.bm01 td{border-left:1px solid #000;border-right:1px solid #000;padding:3px 6px;font-size:.92em;font-family:inherit;background:none;}
+      .bm01 thead th{border:1px solid #000;font-weight:700;text-align:center;white-space:nowrap;}
+      .bm01 tbody td{border-top:none;border-bottom:none;vertical-align:top;}
+      .bm01 tbody tr:last-child td{border-bottom:1px solid #000;}
+      .bm01 tr.bm01-total td{border-top:1px solid #000;}
+      .bm01 .bm01-inv{display:flex;justify-content:space-between;gap:6px;white-space:nowrap;}
+      .bm01 .bm01-box{display:inline-flex;align-items:center;justify-content:center;width:1.15em;height:1.15em;border:1px solid #000;margin-left:6px;vertical-align:-.15em;font-size:.95em;font-weight:700;line-height:1;}
+      .bm01 .bm01-pay{display:flex;align-items:center;gap:3.2em;margin:14px 0 10px;}
+      .bm01 .bm01-dotrow{display:flex;gap:4px;margin-bottom:3px;}
+      .bm01 .bm01-dots{flex:1;border-bottom:1px dotted #000;font-weight:700;min-height:1.2em;}
+      .bm01 .bm01-date{text-align:right;font-style:italic;margin:16px 0 6px;}
+      .bm01 .bm01-sign{display:grid;grid-template-columns:repeat(4,1fr);text-align:center;font-weight:700;font-size:.92em;}
+      .bm01 .bm01-sign .sp{height:5.5em;display:flex;align-items:center;justify-content:center;}
+      .bm01 .bm01-sign .nm{font-weight:700;}
+    </style>
+    <div class="bm01-head">
+      <img src="${LOGO_DATA_URI}" alt="CPC1HN">
+      <div class="bm01-title">GIẤY ĐỀ NGHỊ THANH TOÁN</div>
+      <div class="bm01-code">${escapeHtml(doc.formCode || 'BM-01/KT-CPC1HN')}<br>AD: ${escapeHtml(doc.formVersionDate || '18/09/2020')}</div>
+    </div>
+    <div class="bm01-kg"><b>KÍNH GỬI:</b><div>- BAN GIÁM ĐỐC<br>- PHÒNG KẾ TOÁN</div></div>
+    <p>Tên tôi là: ${escapeHtml(doc.requesterName || '')}</p>
+    <p>Bộ phận công tác: ${escapeHtml(doc.department || '')}</p>
+    <p><i>Xin được thanh toán các hóa đơn chứng từ sau:</i></p>
+    <table>
+      <thead><tr>
+        <th style="width:7%;">STT</th><th style="width:15%;">Ngày tháng</th><th style="width:26%;">Hóa đơn/Chứng từ</th><th style="width:17%;">Thành tiền</th><th>Ghi chú</th>
+      </tr></thead>
+      <tbody>
+        ${items.map((it, i) => {
+          const inv = splitInvoiceNoForPaper(it.invoiceNo);
+          return `<tr>
+            <td style="text-align:center;">${i + 1}</td>
+            <td style="text-align:center;">${fmtDate(it.date)}</td>
+            <td>${inv ? `<div class="bm01-inv"><span>${escapeHtml(inv.series)}</span><span>|</span><span>${escapeHtml(inv.num)}</span></div>` : escapeHtml(it.invoiceNo || '')}</td>
+            <td style="text-align:right;">${money(it.amount)}</td>
+            <td style="font-size:.88em;">${escapeHtml(it.description || '')}</td>
+          </tr>`;
+        }).join('')}
+        <tr class="bm01-total">
+          <td></td><td></td>
+          <td style="text-align:center;font-weight:700;font-style:italic;text-decoration:underline;">Tổng cộng</td>
+          <td style="text-align:right;font-weight:700;">${money(total)}</td>
+          <td></td>
+        </tr>
+      </tbody>
+    </table>
+    <p><i>Bằng chữ:&nbsp; ${escapeHtml(words)}.</i></p>
+    <p style="margin-top:12px;">Lý do thanh toán: ${escapeHtml(reason)}</p>
+    <div class="bm01-pay"><span>Hình thức nhận tiền:</span><span>Tiền mặt${box(!isTransfer)}</span><span>Chuyển khoản${box(isTransfer)}</span></div>
+    ${dotted('Tên tài khoản nhận tiền:', payee.name)}
+    ${dotted('Số tài khoản:', payee.accountNumber)}
+    ${dotted('Tại ngân hàng:', payee.bankName)}
+    <div class="bm01-date">Hà nội, ${fmtDateLongNoPad(doc.documentDate)}</div>
+    <div class="bm01-sign">
+      ${['Người đề nghị', 'Phụ trách bộ phận', 'Kế toán trưởng', 'Thủ trưởng đv'].map((role, i) => {
+        const stamp = doc.status === 'signed' && i < 2;
+        return `<div><div>${role}</div><div class="sp">${stamp ? '<div class="stamp-mark">ĐÃ<br>KÝ</div>' : ''}</div><div class="nm">${i === 0 ? escapeHtml(doc.requesterName || '') : ''}</div></div>`;
+      }).join('')}
+    </div>
+  </div>`;
+}
+
 function renderPaperPreview(doc) {
+  if (doc.type === 'payment') return renderPaymentPaper(doc);
   if (doc.type === 'submission') {
     const total = computeTotal(doc);
     const unit = doc.currency || 'VNĐ';
